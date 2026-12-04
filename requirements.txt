@@ -52,4 +52,3 @@ yarl==1.22.0
 
 # Productive realtime avatar runtime
 livekit-agents[tavus]==1.6.9
-onnxruntime==1.27.0

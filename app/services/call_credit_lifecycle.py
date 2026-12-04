@@ -5,6 +5,7 @@ import psycopg
 from psycopg.rows import dict_row
 from datetime import timedelta
 from fastapi import HTTPException
+from app.security.purpose_authorization import require_profile_purposes
 from app.services.family_repository import FamilyRepository
 from app.services.family_credit_ledger import FamilyCreditLedger as Ledger, PersonalCreditAccount
 from app.services.apple_purchase_registry import ApplePurchaseRegistry
@@ -44,12 +45,35 @@ class CallCreditLifecycle:
         return Ledger.settle(db, CallCreditLifecycle.owner(row), row["call_id"],
                              verified_seconds=min(elapsed, row["reserved_units"]))
 
-    def start(self, *, call_id, profile_id, conversation_id, funding):
+    @staticmethod
+    def select_voice(db, profile_id, *, plan, preference):
+        if preference == "generic":
+            return "generic", "requested"
+        profile = db.execute("""SELECT voice_training_job_id, voice_ready_at
+            FROM digital_human_profiles WHERE profile_id=%s AND consent_verified
+            AND voice_training_status='ready' AND voice_id <> ''
+            AND voice_provider IN ('elevenlabs', 'stay_voice')""", (profile_id,)).fetchone()
+        version = (profile["voice_training_job_id"] or profile["voice_ready_at"]) if profile else None
+        if not version:
+            return "generic", "standard"
+        if plan == "free":
+            return "generic", "plan"
+        try:
+            require_profile_purposes(profile_id, {"memory_context", "voice_synthesis"})
+        except HTTPException as error:
+            if (error.status_code == 403 and isinstance(error.detail, dict)
+                    and error.detail.get("code") == "purpose_consent_required"):
+                return "generic", "permissions"
+            raise
+        return str(version), "trained"
+
+    def start(self, *, call_id, profile_id, conversation_id, funding, voice_preference=None):
         uid = self.principal.user.user_id
         with self.repository.transaction(self.principal) as db:
+            plan = effective_plan(db, uid)
             if funding == "automatic":
                 membership = db.execute("SELECT family_id FROM family_members WHERE user_id=%s", (uid,)).fetchone()
-                funding = "family" if membership and effective_plan(db, uid) == "family" else "personal"
+                funding = "family" if membership and plan == "family" else "personal"
             if funding == "family":
                 owner = self.repository.group(db, uid)["family_id"]
             elif funding == "personal":
@@ -65,6 +89,8 @@ class CallCreditLifecycle:
                 if (prior["member_id"], prior["auth_session_id"], prior["profile_id"], prior["conversation_id"], self.owner(prior)) != (
                     uid, self.principal.session_id, profile_id, conversation_id, owner):
                     raise HTTPException(409, "This call identifier is already in use.")
+                if prior["voice_preference"] != voice_preference:
+                    raise HTTPException(409, "The voice for this call was already selected.")
                 if prior["settled_at"] is not None or prior["expires_at"] <= now:
                     raise HTTPException(409, "This call has ended. Start a new call.")
                 return self.response(prior)
@@ -77,14 +103,18 @@ class CallCreditLifecycle:
             for row in expired:
                 self.settle(db, row, now)
             available = Ledger.balance(db, owner)["available_units"]
-            decision = access_decision(plan=effective_plan(db, uid), action="voice_call", available_units=available)
+            decision = access_decision(plan=plan, action="voice_call", available_units=available)
             if not decision["allowed"]:
                 raise HTTPException(402, detail={**decision, "message": "Add credits to start a voice call."})
             seconds = min(self.WINDOW_SECONDS, available)
+            version, reason = self.select_voice(db, profile_id, plan=plan, preference=voice_preference) \
+                if voice_preference is not None else (None, None)
             Ledger.reserve(db, owner, uid, call_id, mode="voice", seconds=seconds)
             row = db.execute("""UPDATE family_credit_reservations SET profile_id=%s,auth_session_id=%s,
-                conversation_id=%s,created_at=%s,expires_at=%s WHERE call_id=%s RETURNING *""",
-                (profile_id,self.principal.session_id,conversation_id,now,now+timedelta(seconds=seconds),call_id)).fetchone()
+                conversation_id=%s,created_at=%s,expires_at=%s,voice_preference=%s,voice_version=%s,
+                voice_selection_reason=%s WHERE call_id=%s RETURNING *""",
+                (profile_id,self.principal.session_id,conversation_id,now,now+timedelta(seconds=seconds),
+                 voice_preference,version,reason,call_id)).fetchone()
             return self.response(row)
 
     def end(self, call_id):
@@ -111,7 +141,6 @@ class CallCreditLifecycle:
             if not row:
                 raise HTTPException(404, "Call not found.")
             from app.security.profile_authorization import require_profile_access
-            from app.security.purpose_authorization import require_profile_purposes
             require_profile_access(principal=self.principal, profile_id=row["profile_id"])
             require_profile_purposes(row["profile_id"], {"memory_context"})
             owner = self.owner(row)
@@ -120,6 +149,10 @@ class CallCreditLifecycle:
             now = db.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
             if row["settled_at"] is not None or row["expires_at"] <= now:
                 raise HTTPException(409, "This call has ended. Start a new call.")
+            if row["voice_version"] not in (None, "generic"):
+                if effective_plan(db, uid) == "free":
+                    raise HTTPException(403, "The selected voice is no longer included in this plan.")
+                require_profile_purposes(row["profile_id"], {"voice_synthesis"})
             if row["family_id"] and not db.execute("SELECT 1 FROM family_members WHERE family_id=%s AND user_id=%s",
                                                     (row["family_id"],uid)).fetchone():
                 raise HTTPException(403, "Family membership is required.")
@@ -130,12 +163,12 @@ class CallCreditLifecycle:
                 row = db.execute("""UPDATE family_credit_reservations
                     SET reserved_units=reserved_units+%s,expires_at=created_at+(reserved_units+%s)*INTERVAL '1 second'
                     WHERE call_id=%s RETURNING *""", (additional,additional,call_id)).fetchone()
-            elif (row["expires_at"]-now).total_seconds() <= 25:
-                decision = access_decision(plan=effective_plan(db, uid), action="voice_call", available_units=0)
-                raise HTTPException(402, detail={**decision, "message": "Add credits to continue your voice call."})
             return self.response(row)
 
     @staticmethod
     def response(row):
-        return {"call_id": row["call_id"], "conversation_id": row["conversation_id"],
-                "profile_id": row["profile_id"], "expires_at": row["expires_at"], "state": "active"}
+        result = {"call_id": row["call_id"], "conversation_id": row["conversation_id"],
+                  "profile_id": row["profile_id"], "expires_at": row["expires_at"], "state": "active"}
+        if row["voice_version"] is not None:
+            result["voice"] = {"version": row["voice_version"], "reason": row["voice_selection_reason"]}
+        return result

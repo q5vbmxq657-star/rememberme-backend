@@ -78,6 +78,24 @@ def test_failure_releases_slot_but_success_does_not(principal):
     ChatUsage(principal).reserve()
 
 
+def test_revoked_session_can_release_only_its_pending_reservation(principal):
+    url = os.environ["STAY_TEST_DATABASE_URL"]
+    pending = ChatUsage(principal)
+    completed = ChatUsage(principal)
+    pending.reserve()
+    completed.reserve()
+    completed.finish(completed=True)
+    with psycopg.connect(url) as db:
+        db.execute("UPDATE user_sessions SET revoked_at=NOW() WHERE session_id=%s",
+                   (principal.session_id,))
+    pending.finish(completed=False)
+    completed.finish(completed=False)
+    with psycopg.connect(url) as db:
+        rows = db.execute("SELECT request_id,completed FROM chat_weekly_usage WHERE user_id=%s",
+                          (principal.user.user_id,)).fetchall()
+    assert rows == [(completed.request_id, True)]
+
+
 def test_upgrade_and_revocation_are_observed_without_cached_entitlements(principal):
     url = os.environ["STAY_TEST_DATABASE_URL"]
     for _ in range(10):

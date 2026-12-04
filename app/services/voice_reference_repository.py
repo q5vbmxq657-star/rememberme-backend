@@ -68,12 +68,21 @@ class VoiceReferenceRepository:
                         request.consent_revision,request.model_revision,self.active_key_id,encrypted))
 
     def get(self, *, profile_id: UUID, job_id: UUID):
+        row = self._authorized_reference(profile_id=profile_id, job_id=job_id, include_audio=True)
+        return self._decode(row), row['model_revision'], row['consent_revision']
+
+    def validate(self, *, profile_id: UUID, job_id: UUID):
+        self._authorized_reference(profile_id=profile_id, job_id=job_id, include_audio=False)
+
+    def _authorized_reference(self, *, profile_id: UUID, job_id: UUID, include_audio: bool):
         with psycopg.connect(self.repository.database_url, row_factory=dict_row, connect_timeout=10) as db:
             with db.cursor() as cursor:
                 profile, job = self.repository._lock_voice_job(cursor, profile_id, job_id)
                 self.repository._require_profile_write_allowed_with_cursor(cursor, profile_id)
-                cursor.execute("SELECT * FROM self_hosted_voice_references WHERE job_id=%s AND profile_id=%s",
-                               (job_id,profile_id))
+                query = ("SELECT * FROM self_hosted_voice_references WHERE job_id=%s AND profile_id=%s"
+                         if include_audio else
+                         "SELECT consent_revision FROM self_hosted_voice_references WHERE job_id=%s AND profile_id=%s")
+                cursor.execute(query, (job_id, profile_id))
                 row = cursor.fetchone()
                 if (not row or job['provider'] != 'stay_voice' or job['status'] != 'ready'
                         or job['provider_job_id'] != str(job_id)
@@ -81,7 +90,7 @@ class VoiceReferenceRepository:
                         or (job['provider_payload'] or {}).get('_stay_activated') is not True
                         or not self.repository._voice_consent_matches(cursor, profile_id, row['consent_revision'])):
                     raise StaleVoiceTrainingError("This voice reference is no longer available")
-                return self._decode(row), row['model_revision'], row['consent_revision']
+                return row
 
     def _decode(self, row):
         cipher = self.ciphers.get(row['encryption_key_id'])

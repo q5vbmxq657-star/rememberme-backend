@@ -24,6 +24,8 @@ def test_worker_connect_failure_does_not_imply_provider_creation(registry):
 
 def test_worker_connect_exception_requests_cleanup_without_remote_create(registry, monkeypatch):
     from app.workers import avatar_tavus_worker as worker
+    for name in ('TAVUS_API_KEY', 'LIVEKIT_URL', 'LIVEKIT_API_KEY', 'LIVEKIT_API_SECRET'):
+        monkeypatch.setenv(name, 'test-only')
     repo, profile = registry
     repo.authorize = Mock()
     monkeypatch.setattr(worker, 'RuntimeCleanupRepository', lambda: repo)

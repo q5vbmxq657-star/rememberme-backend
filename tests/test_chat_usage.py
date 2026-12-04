@@ -23,7 +23,8 @@ def setup(monkeypatch, *, used=0, duplicate=False):
 def test_last_slot_is_reserved_under_account_lock(monkeypatch):
     usage, db = setup(monkeypatch, used=9)
     # The advisory-lock execute does not fetch a row.
-    db.execute.return_value.fetchone.side_effect = [None, {"start": "2026-10-05"}, {"used": 9}]
+    db.execute.return_value.fetchone.side_effect = [None, {"start": "2026-10-05"}, {"used": 9},
+                                                   {"created_at": "reservation-time"}]
     usage.reserve()
     queries = [call.args[0] for call in db.execute.call_args_list]
     assert "pg_advisory_xact_lock" in queries[0]
@@ -51,5 +52,21 @@ def test_duplicate_cannot_start_another_provider_request(monkeypatch):
 
 def test_failure_does_not_remove_completed_usage(monkeypatch):
     usage, db = setup(monkeypatch)
+    db.execute.return_value.fetchone.side_effect = [None, {"start": "2026-10-05"}, {"used": 0},
+                                                   {"created_at": "reservation-time"}]
+    db.execute.return_value.rowcount = 1
+    usage.reserve()
+    usage.finish(completed=True)
+    count = db.execute.call_count
     usage.finish(completed=False)
-    assert "AND NOT completed" in db.execute.call_args.args[0]
+    assert db.execute.call_count == count
+    assert "UPDATE chat_weekly_usage SET completed=TRUE" in db.execute.call_args.args[0]
+
+
+def test_unreserved_request_cannot_release_another_requests_allowance(monkeypatch):
+    usage, db = setup(monkeypatch)
+    connect = Mock()
+    monkeypatch.setattr(chat_usage.psycopg, "connect", connect)
+    usage.finish(completed=False)
+    db.execute.assert_not_called()
+    connect.assert_not_called()

@@ -201,6 +201,57 @@ def test_history_setup_failure_closes_service(setup, monkeypatch):
     service.emotional_reasoning_service.close.assert_called_once()
 
 
+@pytest.mark.parametrize("disconnect_before_body", [False, True])
+def test_response_lifecycle_releases_allowance_when_body_cannot_start(
+    setup, monkeypatch, disconnect_before_body,
+):
+    _, request = setup
+    authorization = Mock()
+    usage = Mock()
+    history = SimpleNamespace(
+        prepare=lambda *args, **kwargs: (request, SimpleNamespace(consent_revision=3), authorization))
+    monkeypatch.setattr(route, "require_profile_access", Mock())
+    monkeypatch.setattr(route, "require_profile_purposes", Mock(return_value=SimpleNamespace(revision=3)))
+    monkeypatch.setattr(route, "MemoryConversationHistoryService", lambda: history)
+    monkeypatch.setattr(route, "conversation_usage", lambda *args, **kwargs: usage)
+    factory = Mock(side_effect=RuntimeError("private provider details"))
+    monkeypatch.setattr(route, "StreamingMemoryService", factory)
+    response = route.stream_memory_chat(request, principal=object())
+    sent = []
+
+    async def consume():
+        started = asyncio.Event()
+
+        async def send(message):
+            sent.append(message)
+            if message["type"] == "http.response.start":
+                started.set()
+                if disconnect_before_body:
+                    await asyncio.Future()
+
+        async def receive():
+            if disconnect_before_body:
+                await started.wait()
+                return {"type": "http.disconnect"}
+            await asyncio.Future()
+
+        await asyncio.wait_for(
+            response({"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send),
+            timeout=3,
+        )
+
+    asyncio.run(consume())
+    usage.reserve.assert_called_once()
+    usage.finish.assert_called_once_with(completed=False)
+    output = b"".join(message.get("body", b"") for message in sent)
+    if disconnect_before_body:
+        factory.assert_not_called()
+        assert output == b""
+    else:
+        factory.assert_called_once()
+        assert b"event: error\n" in output and b"private provider" not in output
+
+
 def test_partial_initialization_closes_created_client(monkeypatch):
     client = Mock()
     monkeypatch.setattr(module, 'make_memory_chat_openai_client', lambda: client)

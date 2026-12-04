@@ -2,17 +2,16 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import os
-import asyncio
-import logging
-from contextlib import asynccontextmanager, suppress
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from starlette.concurrency import run_in_threadpool
+from app.lifecycle import lifespan
 
+from app.routes.billing import router as billing_router
+from app.routes.pricing import router as pricing_router
 from app.routes.memory import router as memory_router
 from app.routes.voice import router as voice_router
 from app.routes.vector_memory import router as vector_memory_router
@@ -41,77 +40,13 @@ from app.routes.podcast import public_router as podcast_public_router, router as
 from app.security.client_auth import require_client_key
 from app.security.user_auth import require_authenticated_principal
 
-@asynccontextmanager
-async def lifespan(_app):
-    from app.services.runtime_cleanup_service import RuntimeCleanupService
-    from app.services.erasure_recovery_service import run_erasure_recovery
-    from app.services.openai_realtime_cleanup_service import OpenAIRealtimeCleanupService
-
-    async def run_runtime_recovery():
-        while True:
-            try:
-                await RuntimeCleanupService().run()
-            except Exception:
-                logging.getLogger(__name__).error("Runtime cleanup initialization will be retried.")
-            try:
-                from app.services.call_credit_lifecycle import CallCreditLifecycle
-                await run_in_threadpool(CallCreditLifecycle.sweep_expired)
-            except Exception:
-                logging.getLogger(__name__).error("Call credit cleanup will be retried.")
-            await asyncio.sleep(5)
-
-    recovery = asyncio.create_task(run_runtime_recovery())
-    erasure_recovery = asyncio.create_task(run_erasure_recovery())
-    async def run_openai_recovery():
-        while True:
-            try:
-                await OpenAIRealtimeCleanupService().run()
-            except Exception:
-                logging.getLogger(__name__).error("OpenAI cleanup initialization will be retried.")
-            await asyncio.sleep(5)
-
-    openai_recovery = asyncio.create_task(run_openai_recovery())
-    async def run_family_retention():
-        from app.services.family_repository import FamilyRepository
-        while True:
-            try:
-                await run_in_threadpool(FamilyRepository().purge_expired)
-            except Exception:
-                logging.getLogger(__name__).error("Family invitation cleanup will be retried.")
-            await asyncio.sleep(60)
-
-    family_retention = asyncio.create_task(run_family_retention())
-    from app.services.apple_allowance_scheduler import run_annual_allowances
-    annual_allowances = asyncio.create_task(run_annual_allowances())
-    try:
-        yield
-    finally:
-        recovery.cancel()
-        erasure_recovery.cancel()
-        openai_recovery.cancel()
-        family_retention.cancel()
-        annual_allowances.cancel()
-        with suppress(asyncio.CancelledError):
-            await recovery
-        with suppress(asyncio.CancelledError):
-            await erasure_recovery
-        with suppress(asyncio.CancelledError):
-            await openai_recovery
-        with suppress(asyncio.CancelledError):
-            await family_retention
-        with suppress(asyncio.CancelledError):
-            await annual_allowances
-
-
 app = FastAPI(
     title="RememberMeAI Backend",
     version="0.16.0",
     lifespan=lifespan,
 )
 
-from app.routes.pricing import router as pricing_router
 app.include_router(pricing_router)
-from app.routes.billing import router as billing_router
 app.include_router(billing_router)
 
 

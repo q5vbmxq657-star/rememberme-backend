@@ -34,9 +34,11 @@ def call(principal):
 
 def test_concurrent_start_retry_creates_one_reservation(call, principal):
     service, args, owner = call
+    args["voice_preference"] = "automatic"
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda _: service.start(**args), range(8)))
     assert len({r["call_id"] for r in results}) == 1
+    assert all(r["voice"] == {"version": "generic", "reason": "standard"} for r in results)
     with FamilyRepository().transaction(principal) as db:
         assert Ledger.balance(db, owner)["reserved_units"] == 60
 
@@ -120,20 +122,99 @@ def test_renewal_extends_same_reservation_and_rechecks_consent(call, principal):
     service.end(args["call_id"])
 
 
-def test_depleted_credit_returns_confirmed_limit_on_renewal(call, principal):
+def test_last_reserved_seconds_are_not_cut_off_when_renewal_has_no_more_credit(call, principal):
     service, args, owner = call
     service.start(**args)
     with FamilyRepository().transaction(principal) as db:
         # Reserve the rest on another active call, without mutating the grant.
         available = Ledger.balance(db, owner)["available_units"]
         Ledger.reserve(db, owner, principal.user.user_id, uuid4(), mode="voice", seconds=available)
-        db.execute("""UPDATE family_credit_reservations SET created_at=created_at-INTERVAL '40 seconds',
-            expires_at=expires_at-INTERVAL '40 seconds' WHERE call_id=%s""", (args["call_id"],))
-    with pytest.raises(HTTPException) as error:
-        service.renew(args["call_id"])
-    assert error.value.status_code == 402
-    assert error.value.detail["reason"] == "insufficient_credits"
+        expiry = db.execute("""UPDATE family_credit_reservations SET created_at=created_at-INTERVAL '40 seconds',
+            expires_at=expires_at-INTERVAL '40 seconds' WHERE call_id=%s RETURNING expires_at""",
+            (args["call_id"],)).fetchone()["expires_at"]
+    assert service.renew(args["call_id"])["expires_at"] == expiry
     service.end(args["call_id"])
+
+
+def _activate_voice(db, profile, version):
+    db.execute("""UPDATE digital_human_profiles SET consent_verified=true,
+        voice_training_status='ready', voice_provider='elevenlabs', voice_id=%s,
+        voice_training_job_id=%s, voice_ready_at=NOW() WHERE profile_id=%s""",
+        ("test_" + version.replace("-", ""), version, profile))
+
+
+def _grant_plus(db, owner):
+    transaction = str(uuid4().int)
+    db.execute("""INSERT INTO apple_subscription_ownership
+        (environment,original_transaction_id,account_token) VALUES ('Production',%s,%s)""",
+        (transaction, owner.account_token))
+    db.execute("""INSERT INTO apple_purchase_transactions
+        (environment,transaction_id,original_transaction_id,product_id,plan,cadence,paid_from,paid_until)
+        VALUES ('Production',%s,%s,'test.plus','plus','monthly',NOW()-INTERVAL '1 day',NOW()+INTERVAL '29 days')""",
+        (transaction, transaction))
+    return transaction
+
+
+def _usage(principal, args):
+    return VoiceTurnUsage(principal, SimpleNamespace(
+        voice_call_id=args["call_id"], profile_id=args["profile_id"], conversation_id=args["conversation_id"]))
+
+
+def test_free_trained_profile_starts_generic_and_cannot_switch_after_upgrade(call, principal):
+    service, args, owner = call
+    version = str(uuid4())
+    with FamilyRepository().transaction(principal) as db:
+        _activate_voice(db, args["profile_id"], version)
+    args["voice_preference"] = "automatic"
+    assert service.start(**args)["voice"] == {"version": "generic", "reason": "plan"}
+    _usage(principal, args).reserve(voice_version="generic")
+    with FamilyRepository().transaction(principal) as db:
+        _grant_plus(db, owner)
+    assert service.start(**args)["voice"] == {"version": "generic", "reason": "plan"}
+    with pytest.raises(HTTPException) as error:
+        _usage(principal, args).reserve(voice_version=version)
+    assert error.value.status_code == 409
+    _usage(principal, args).reserve(voice_version="generic")
+
+
+def test_paid_trained_voice_is_pinned_through_retraining_until_access_is_revoked(call, principal):
+    service, args, owner = call
+    version = str(uuid4())
+    with FamilyRepository().transaction(principal) as db:
+        transaction = _grant_plus(db, owner)
+        _activate_voice(db, args["profile_id"], version)
+        db.execute("""UPDATE profile_purpose_consents SET purposes=purposes || ARRAY['voice_synthesis'],
+            revision=revision+1 WHERE profile_id=%s""", (args["profile_id"],))
+    args["voice_preference"] = "automatic"
+    assert service.start(**args)["voice"] == {"version": version, "reason": "trained"}
+    _usage(principal, args).reserve(voice_version=version)
+    with FamilyRepository().transaction(principal) as db:
+        _activate_voice(db, args["profile_id"], str(uuid4()))
+    assert service.renew(args["call_id"])["voice"] == {"version": version, "reason": "trained"}
+    with pytest.raises(HTTPException) as mismatch:
+        service.start(**{**args, "voice_preference": "generic"})
+    assert mismatch.value.status_code == 409
+    with FamilyRepository().transaction(principal) as db:
+        db.execute("UPDATE apple_purchase_transactions SET revoked_at=NOW() WHERE transaction_id=%s",
+                   (transaction,))
+    with pytest.raises(HTTPException) as revoked:
+        _usage(principal, args).reserve(voice_version=version)
+    assert revoked.value.status_code == 403
+    with pytest.raises(HTTPException) as renewal:
+        service.renew(args["call_id"])
+    assert renewal.value.status_code == 403
+
+
+def test_paid_default_can_choose_standard_voice_and_separates_missing_consent(call, principal):
+    service, args, owner = call
+    with FamilyRepository().transaction(principal) as db:
+        _grant_plus(db, owner)
+        _activate_voice(db, args["profile_id"], str(uuid4()))
+    assert service.start(**args, voice_preference="automatic")["voice"] == {
+        "version": "generic", "reason": "permissions"}
+    new_call = {**args, "call_id": uuid4(), "conversation_id": uuid4()}
+    assert service.start(**new_call, voice_preference="generic")["voice"] == {
+        "version": "generic", "reason": "requested"}
 
 
 def test_session_erasure_removes_reservation_without_blocking_deletion(call, principal):

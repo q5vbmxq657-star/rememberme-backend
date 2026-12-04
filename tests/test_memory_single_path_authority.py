@@ -281,7 +281,7 @@ def test_asgi_disconnect_closes_stream_even_while_sending_a_chunk(monkeypatch):
         finally:
             closed()
 
-    service = SimpleNamespace(stream_response=source, close=Mock(), _event=StreamingMemoryService._event)
+    service = SimpleNamespace(stream_response=source, close=Mock())
     monkeypatch.setattr(streaming_memory, "StreamingMemoryService", lambda: service)
     repository, principal = install_history(monkeypatch, streaming_memory)
     monkeypatch.setattr(streaming_memory, "retrieval_service", SimpleNamespace(retrieve=lambda **kwargs: []))

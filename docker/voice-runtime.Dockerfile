@@ -5,6 +5,7 @@ WORKDIR /srv/stay
 COPY voice_runtime/requirements.txt /srv/stay/requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app/schemas/self_hosted_voice.py /srv/stay/app/schemas/self_hosted_voice.py
+COPY app/services/voice_pcm_stream.py /srv/stay/app/services/voice_pcm_stream.py
 COPY voice_runtime /srv/stay/voice_runtime
 RUN useradd --uid 10001 --create-home voice
 USER 10001

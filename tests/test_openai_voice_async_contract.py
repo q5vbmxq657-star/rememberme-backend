@@ -1,4 +1,5 @@
 import asyncio
+from threading import get_ident
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -33,6 +34,7 @@ def test_transcription_yields_and_does_not_force_a_language(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-only")
 
     async def scenario():
+        event_thread = get_ident()
         started = asyncio.Event()
         release = asyncio.Event()
 
@@ -47,7 +49,12 @@ def test_transcription_yields_and_does_not_force_a_language(monkeypatch):
         monkeypatch.setattr(voice_module, "AsyncOpenAI", factory)
         upload = Upload()
         service = OpenAIVoiceService()
-        task = asyncio.create_task(service.transcribe(upload, authorize=Mock()))
+        authorization = Mock(side_effect=lambda: get_ident())
+
+        def verify_off_loop():
+            assert authorization() != event_thread
+
+        task = asyncio.create_task(service.transcribe(upload, authorize=verify_off_loop))
         await asyncio.wait_for(started.wait(), timeout=1)
         assert not task.done()
         release.set()
@@ -58,7 +65,35 @@ def test_transcription_yields_and_does_not_force_a_language(monkeypatch):
         upload.read.assert_awaited_once_with(service.MAX_RECORDING_BYTES + 1)
         assert factory.call_args.kwargs["timeout"] == 45.0
         assert factory.call_args.kwargs["max_retries"] == 0
+        assert authorization.call_count == 2
         assert client.closed
+
+    asyncio.run(scenario())
+
+
+def test_stt_route_authorizes_and_rechecks_off_event_loop(monkeypatch):
+    async def scenario():
+        event_thread = get_ident()
+        calls = []
+
+        def check_profile(**kwargs):
+            assert get_ident() != event_thread
+            calls.append("profile")
+
+        def check_consent(profile_id, purposes, *, expected_revision):
+            assert get_ident() != event_thread
+            assert purposes == {"memory_context"}
+            calls.append(expected_revision)
+            return SimpleNamespace(revision=1)
+
+        monkeypatch.setattr(voice_routes, "require_profile_access", check_profile)
+        monkeypatch.setattr(voice_routes, "require_profile_purposes", check_consent)
+        service = SimpleNamespace(transcribe=AsyncMock(return_value={"text": "Hello"}))
+        monkeypatch.setattr(voice_routes, "OpenAIVoiceService", lambda: service)
+        upload = Upload()
+        assert await voice_routes.transcribe_audio(upload) == {"text": "Hello"}
+        assert calls == ["profile", None, "profile", 1]
+        upload.close.assert_awaited_once()
 
     asyncio.run(scenario())
 

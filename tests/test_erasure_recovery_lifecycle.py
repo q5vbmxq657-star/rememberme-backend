@@ -6,6 +6,7 @@ from app.services import erasure_recovery_service as recovery
 
 
 def test_profile_failure_does_not_stop_account_recovery_or_retention(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "dbname=unused_test")
     profiles = AsyncMock(side_effect=RuntimeError("private diagnostics"))
     accounts = AsyncMock(return_value={"completed": 1, "pending": 0})
     retention = Mock(return_value=2)

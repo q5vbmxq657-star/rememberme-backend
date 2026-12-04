@@ -12,6 +12,7 @@ from typing import List, Optional
 from uuid import UUID, uuid4
 
 import httpx
+import re
 from app.schemas.voice_delivery import VoiceDelivery
 from app.services.avatar_media_analysis_service import (
     AvatarMediaAnalysisError,
@@ -180,17 +181,10 @@ class ElevenLabsVoiceService:
         ] = None,
     ) -> None:
         self.training_provider = os.getenv("STAY_VOICE_TRAINING_PROVIDER", "elevenlabs").strip()
-        if self.training_provider not in {"elevenlabs", "stay_voice"}:
-            raise ElevenLabsVoiceProviderError("Unsupported voice training provider.")
         self.api_key = (
             os.getenv("ELEVENLABS_API_KEY")
             or ""
         ).strip()
-
-        if not self.api_key and self.training_provider == "elevenlabs":
-            raise ElevenLabsVoiceProviderError(
-                "ELEVENLABS_API_KEY is missing."
-            )
 
         self.default_voice_id = (
             os.getenv(
@@ -198,11 +192,6 @@ class ElevenLabsVoiceService:
             )
             or ""
         ).strip()
-
-        if not self.default_voice_id and self.training_provider == "elevenlabs":
-            raise ElevenLabsVoiceProviderError(
-                "ELEVENLABS_DEFAULT_VOICE_ID is missing."
-            )
 
         self.model_id = (
             os.getenv(
@@ -217,16 +206,20 @@ class ElevenLabsVoiceService:
             or DigitalHumanProfileRepository()
         )
 
+    def _elevenlabs_headers(self) -> dict[str, str]:
+        if not self.api_key:
+            raise ElevenLabsVoiceProviderError("ElevenLabs is not configured.")
+        return {"xi-api-key": self.api_key}
+
     async def list_voices(self):
+        headers = self._elevenlabs_headers()
         async with httpx.AsyncClient(
             timeout=30
         ) as client:
             response = await client.get(
                 "https://api.elevenlabs.io/v2/voices",
                 params={"category": "premade"},
-                headers={
-                    "xi-api-key": self.api_key,
-                },
+                headers=headers,
             )
 
         self._raise_provider_error(
@@ -274,6 +267,11 @@ class ElevenLabsVoiceService:
 
         validated_samples = await asyncio.to_thread(self._validate_samples, samples)
         consent = await asyncio.to_thread(require_profile_purposes, profile_id, {"voice_synthesis"})
+        training_provider = getattr(self, "training_provider", "elevenlabs")
+        if training_provider not in {"elevenlabs", "stay_voice"}:
+            raise ElevenLabsVoiceProviderError("Unsupported voice training provider.")
+        if training_provider == "elevenlabs":
+            self._elevenlabs_headers()
         await asyncio.to_thread(self._validate_sample_audio, validated_samples)
 
         profile = await asyncio.to_thread(self.repository.ensure,
@@ -291,7 +289,6 @@ class ElevenLabsVoiceService:
         )
 
         job_id = uuid4()
-        training_provider = getattr(self, "training_provider", "elevenlabs")
         if training_provider == "stay_voice":
             request_hash = hashlib.sha256((request_hash + ':stay_voice:' + os.environ.get(
                 'STAY_VOICE_MODEL_REVISION', '')).encode()).hexdigest()
@@ -453,9 +450,10 @@ class ElevenLabsVoiceService:
             raise
 
     async def _create_elevenlabs_voice(self, files, form_data):
+        headers = self._elevenlabs_headers()
         async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20, read=180, write=180, pool=20)) as client:
             response = await client.post("https://api.elevenlabs.io/v1/voices/add",
-                headers={"xi-api-key": self.api_key}, data=form_data, files=files)
+                headers=headers, data=form_data, files=files)
         self._raise_provider_error(response, operation="Voice cloning")
         return self._clone_response(response)
 
@@ -471,9 +469,10 @@ class ElevenLabsVoiceService:
                 or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in voice_id)):
             raise ElevenLabsVoiceConflictError("Voice verification cannot be confirmed for this request.")
         await asyncio.to_thread(require_profile_purposes, profile_id, {"voice_synthesis"}, expected_revision=revision)
+        headers = self._elevenlabs_headers()
         async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
             response = await client.get(f"https://api.elevenlabs.io/v1/voices/{voice_id}",
-                headers={"xi-api-key": self.api_key})
+                headers=headers)
         self._raise_provider_error(response, operation="Voice verification")
         try:
             payload = response.json()
@@ -502,34 +501,24 @@ class ElevenLabsVoiceService:
     ) -> VoiceSynthesisResult:
         profile = await asyncio.to_thread(self.repository.get, profile_id)
 
-        if voice_version != "generic" and profile is not None and profile.has_personalized_voice:
-            selected_version = voice_version or profile.voice_training_job_id
+        selected_job_id = await asyncio.to_thread(self._self_hosted_job, profile_id, profile, voice_version)
+        if selected_job_id is not None:
+            from app.schemas.self_hosted_voice import normalize_voice_language
+            from app.services.self_hosted_voice_provider import SelfHostedVoiceProvider
+            from app.services.self_hosted_voice_client import SelfHostedVoiceUnavailableError
             try:
-                selected_job_id = UUID(str(selected_version))
-            except ValueError:
-                selected_job_id = None
-            selected_job = (await asyncio.to_thread(self.repository.get_training_job, selected_job_id)
-                if selected_job_id and (profile.voice_provider == 'stay_voice'
-                    or selected_version != profile.voice_training_job_id) else None)
-            if selected_job and selected_job.get('provider') == 'stay_voice':
-                from app.schemas.self_hosted_voice import normalize_voice_language
-                try:
-                    language = normalize_voice_language(language or '')
-                except ValueError as error:
-                    raise ElevenLabsVoiceValidationError('This output language is not supported by the selected voice.') from error
-                if str(selected_job.get('profile_id')) != str(profile_id):
-                    raise ElevenLabsVoiceValidationError('A supported output language and matching profile are required.')
-                from app.services.self_hosted_voice_provider import SelfHostedVoiceProvider
-                from app.services.self_hosted_voice_client import SelfHostedVoiceUnavailableError
-                try:
-                    async with asyncio.timeout(75):
-                        audio = await SelfHostedVoiceProvider(self.repository).synthesize(
-                            profile_id=profile_id, job_id=selected_job_id, text=text, language=language, delivery=delivery)
-                except StaleVoiceTrainingError as error:
-                    raise ElevenLabsVoiceConflictError('This voice is no longer available.') from error
-                except (SelfHostedVoiceUnavailableError, ValueError) as error:
-                    raise ElevenLabsVoiceProviderError('Voice generation is unavailable.') from error
-                return VoiceSynthesisResult(audio_stream=audio, voice_mode='personalized', media_type='audio/wav')
+                language = normalize_voice_language(language or '')
+            except ValueError as error:
+                raise ElevenLabsVoiceValidationError('This output language is not supported by the selected voice.') from error
+            try:
+                async with asyncio.timeout(75):
+                    audio = await SelfHostedVoiceProvider(self.repository).synthesize(
+                        profile_id=profile_id, job_id=selected_job_id, text=text, language=language, delivery=delivery)
+            except StaleVoiceTrainingError as error:
+                raise ElevenLabsVoiceConflictError('This voice is no longer available.') from error
+            except (SelfHostedVoiceUnavailableError, ValueError) as error:
+                raise ElevenLabsVoiceProviderError('Voice generation is unavailable.') from error
+            return VoiceSynthesisResult(audio_stream=audio, voice_mode='personalized', media_type='audio/wav')
 
         personalized_voice_id = await asyncio.to_thread(
             self._voice_for_version, profile_id, profile, voice_version)
@@ -587,6 +576,83 @@ class ElevenLabsVoiceService:
         await asyncio.to_thread(require_profile_purposes, profile_id, purposes, expected_revision=consent.revision)
         return result
 
+    def _self_hosted_job(self, profile_id: UUID, profile, version: str | None) -> UUID | None:
+        if version == "generic" or profile is None or not profile.has_personalized_voice:
+            return None
+        selected = version or profile.voice_training_job_id
+        if profile.voice_provider != "stay_voice" and selected == profile.voice_training_job_id:
+            return None
+        try:
+            job_id = UUID(str(selected))
+        except ValueError:
+            return None
+        job = self.repository.get_training_job(job_id)
+        if not job or job.get("provider") != "stay_voice":
+            return None
+        if str(job.get("profile_id")) != str(profile_id):
+            raise ElevenLabsVoiceConflictError("The selected call voice is no longer available.")
+        return job_id
+
+    async def stream_for_profile(self, *, client, profile_id, text, voice_version,
+                                 language, delivery=None):
+        from contextlib import aclosing
+        from app.services.voice_pcm_stream import VoiceStreamError
+
+        profile = await asyncio.to_thread(self.repository.get, profile_id)
+        job_id = await asyncio.to_thread(self._self_hosted_job, profile_id, profile, voice_version)
+        if job_id is not None:
+            from app.services.self_hosted_voice_provider import SelfHostedVoiceProvider
+            provider = SelfHostedVoiceProvider(self.repository)
+            async with aclosing(provider.stream_speech(
+                client=client, profile_id=profile_id, job_id=job_id, text=text,
+                language=language, delivery=delivery,
+            )) as stream:
+                async for frame in stream:
+                    yield frame
+            return
+
+        voice_id = await asyncio.to_thread(self._voice_for_version, profile_id, profile, voice_version)
+        if (voice_version == "generic") != (voice_id is None):
+            raise ElevenLabsVoiceConflictError("The selected call voice is no longer available.")
+        purposes = {"voice_synthesis"} if voice_id else {"memory_context"}
+        consent = await asyncio.to_thread(require_profile_purposes, profile_id, purposes)
+        voice_id = voice_id or self.default_voice_id
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", voice_id):
+            raise VoiceStreamError("Voice provider is unavailable")
+        headers = self._elevenlabs_headers()
+        model = os.getenv("ELEVENLABS_STREAM_MODEL_ID", "").strip() or self.model_id
+        payload = {"text": text, "model_id": model,
+                   "voice_settings": self._voice_settings(delivery, model_id=model)}
+        next_check = 0.0
+        pending = b""
+        async with client.stream(
+            "POST", f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream",
+            params={"output_format": "pcm_24000"},
+            headers=headers,
+            json=payload,
+        ) as response:
+            if response.status_code != 200 or response.headers.get("content-type", "").split(";")[0].strip().lower() not in {
+                "audio/pcm", "audio/raw", "application/octet-stream",
+            }:
+                raise VoiceStreamError("Voice provider did not return PCM")
+            async for data in response.aiter_bytes():
+                now = asyncio.get_running_loop().time()
+                if now >= next_check:
+                    await asyncio.to_thread(require_profile_purposes, profile_id, purposes,
+                                            expected_revision=consent.revision)
+                    if voice_version != "generic":
+                        latest = await asyncio.to_thread(self.repository.get, profile_id)
+                        if await asyncio.to_thread(self._voice_for_version, profile_id, latest, voice_version) != voice_id:
+                            raise ElevenLabsVoiceConflictError("The selected call voice is no longer available.")
+                    next_check = now + 1
+                block = pending + data
+                even = len(block) & ~1
+                if even:
+                    yield 24000, block[:even]
+                pending = block[even:]
+            if pending:
+                raise VoiceStreamError("Incomplete audio sample")
+
     def _voice_for_version(self, profile_id: UUID, profile, version: str | None) -> str | None:
         if profile is not None and profile.profile_id != profile_id:
             raise ElevenLabsVoiceConflictError("The selected call voice is no longer available.")
@@ -638,6 +704,9 @@ class ElevenLabsVoiceService:
             voice_id
             or self.default_voice_id
         ).strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", selected_voice_id):
+            raise ElevenLabsVoiceProviderError("No compatible ElevenLabs voice is configured.")
+        headers = self._elevenlabs_headers()
 
         payload = {
             "text": clean_text,
@@ -654,7 +723,7 @@ class ElevenLabsVoiceService:
                     f"text-to-speech/{selected_voice_id}"
                 ),
                 headers={
-                    "xi-api-key": self.api_key,
+                    **headers,
                     "Content-Type":
                         "application/json",
                     "Accept": "audio/mpeg",
@@ -669,8 +738,8 @@ class ElevenLabsVoiceService:
 
         return BytesIO(response.content)
 
-    def _voice_settings(self, delivery: VoiceDelivery | None) -> dict:
-        if self.model_id.startswith("eleven_v3"):
+    def _voice_settings(self, delivery: VoiceDelivery | None, *, model_id: str | None = None) -> dict:
+        if (model_id or self.model_id).startswith("eleven_v3"):
             energy = delivery.energy if delivery else 0.5
             return {"stability": 0.0 if energy >= 0.75 else (1.0 if energy <= 0.25 else 0.5)}
 
@@ -696,9 +765,7 @@ class ElevenLabsVoiceService:
         *,
         profile_id: UUID,
     ) -> None:
-        profile = self.repository.require(
-            profile_id
-        )
+        profile = await asyncio.to_thread(self.repository.require, profile_id)
 
         voice_id = profile.voice_id
         from app.services.voice_reference_repository import VoiceReferenceRepository
@@ -710,15 +777,16 @@ class ElevenLabsVoiceService:
             raise ElevenLabsVoiceError("The voice provider does not support this deletion path.")
 
         if not voice_id:
-            self._clear_deleted_voice(profile)
+            await asyncio.to_thread(self._clear_deleted_voice, profile)
             return
 
         await self.delete_voice_resource(voice_id=voice_id)
-        self._clear_deleted_voice(profile)
+        await asyncio.to_thread(self._clear_deleted_voice, profile)
 
     async def delete_voice_resource(self, *, voice_id: str) -> None:
         if not voice_id or any(character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for character in voice_id):
             raise ElevenLabsVoiceValidationError("Invalid voice resource identifier.")
+        headers = self._elevenlabs_headers()
         async with httpx.AsyncClient(
             timeout=30
         ) as client:
@@ -727,9 +795,7 @@ class ElevenLabsVoiceService:
                     "https://api.elevenlabs.io/"
                     f"v1/voices/{voice_id}"
                 ),
-                headers={
-                    "xi-api-key": self.api_key,
-                },
+                headers=headers,
             )
 
         # ElevenLabs also reports already-absent voices as HTTP 400.

@@ -1,6 +1,7 @@
 import os
+
 import psycopg
-from openai import OpenAI
+from openai import OpenAI, OpenAIError
 
 
 class SystemHealthService:
@@ -8,19 +9,20 @@ class SystemHealthService:
         self.database_url = os.getenv("DATABASE_URL")
         self.openai_api_key = os.getenv("OPENAI_API_KEY")
         self.embedding_model = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
-        self.vector_backend = os.getenv("VECTOR_MEMORY_BACKEND", "json")
 
     def check(self):
+        database = self._check_database()
+        openai = self._check_openai()
         return {
-            "status": "ok",
+            "status": "ok" if database["status"] == openai["status"] == "ok" else "degraded",
             "backend": {
-                "vector_memory_backend": self.vector_backend,
-                "database_configured": self.database_url is not None,
-                "openai_configured": self.openai_api_key is not None,
+                "vector_memory_backend": "pgvector",
+                "database_configured": bool(self.database_url),
+                "openai_configured": bool(self.openai_api_key),
                 "embedding_model": self.embedding_model,
             },
-            "database": self._check_database(),
-            "openai": self._check_openai(),
+            "database": database,
+            "openai": openai,
         }
 
     def _check_database(self):
@@ -30,46 +32,22 @@ class SystemHealthService:
                 "detail": "DATABASE_URL is not configured."
             }
 
-        with psycopg.connect(self.database_url) as connection:
-            with connection.cursor() as cursor:
-                cursor.execute("SELECT 1;")
-                cursor.fetchone()
-
-                cursor.execute(
+        try:
+            with psycopg.connect(self.database_url, connect_timeout=3) as connection:
+                connection.execute("SET LOCAL statement_timeout = '2s'")
+                vector_enabled, table_exists = connection.execute(
                     """
-                    SELECT EXISTS (
-                        SELECT 1
-                        FROM pg_extension
-                        WHERE extname = 'vector'
-                    );
+                    SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector'),
+                           to_regclass('memory_embeddings') IS NOT NULL
                     """
-                )
-                vector_enabled = cursor.fetchone()[0]
-
-                cursor.execute(
-                    """
-                    SELECT EXISTS (
-                        SELECT 1
-                        FROM information_schema.tables
-                        WHERE table_name = 'memory_embeddings'
-                    );
-                    """
-                )
-                table_exists = cursor.fetchone()[0]
-
-                cursor.execute(
-                    """
-                    SELECT COUNT(*)
-                    FROM memory_embeddings;
-                    """
-                )
-                memory_embedding_count = cursor.fetchone()[0] if table_exists else 0
+                ).fetchone()
+        except psycopg.Error:
+            return {"status": "unavailable", "detail": "Database diagnostics did not respond."}
 
         return {
-            "status": "ok",
+            "status": "ok" if vector_enabled and table_exists else "degraded",
             "pgvector_enabled": vector_enabled,
             "memory_embeddings_table_exists": table_exists,
-            "memory_embedding_count": memory_embedding_count,
         }
 
     def _check_openai(self):
@@ -79,17 +57,18 @@ class SystemHealthService:
                 "detail": "OPENAI_API_KEY is not configured."
             }
 
-        client = OpenAI(api_key=self.openai_api_key)
-
-        embedding = client.embeddings.create(
-            model=self.embedding_model,
-            input="health check"
-        )
-
-        dimensions = len(embedding.data[0].embedding)
+        try:
+            with OpenAI(api_key=self.openai_api_key, timeout=4, max_retries=0) as client:
+                embedding = client.embeddings.create(
+                    model=self.embedding_model,
+                    input="health check",
+                )
+                dimensions = len(embedding.data[0].embedding) if embedding.data else 0
+        except OpenAIError:
+            dimensions = 0
 
         return {
-            "status": "ok",
+            "status": "ok" if dimensions else "unavailable",
             "embedding_model": self.embedding_model,
             "embedding_dimensions": dimensions,
         }

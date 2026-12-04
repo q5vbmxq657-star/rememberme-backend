@@ -6,6 +6,7 @@ import io
 import os
 import textwrap
 import wave
+from contextlib import aclosing
 from uuid import UUID, uuid4
 
 import av
@@ -15,6 +16,7 @@ from app.security.purpose_authorization import require_profile_purposes
 from app.services.self_hosted_voice_client import SelfHostedVoiceClient
 from app.services.voice_reference_repository import VoiceReferenceRepository
 from app.services.voice_audio_processing import process_audio
+from app.services.voice_pcm_stream import PCM_RATES, VoiceStreamError, VoiceStreamUnsupported
 
 
 class SelfHostedVoiceProvider:
@@ -99,3 +101,40 @@ class SelfHostedVoiceProvider:
         await asyncio.to_thread(self.references.get, profile_id=profile_id, job_id=job_id)
         output.seek(0)
         return output
+
+    async def stream_speech(self, *, client, profile_id, job_id, text, language, delivery=None):
+        audio, model, revision = await asyncio.to_thread(self.references.get, profile_id=profile_id, job_id=job_id)
+        reference = base64.b64encode(audio).decode()
+        started = False
+        try:
+            for segment in textwrap.wrap(text, width=450, break_on_hyphens=False):
+                request = SelfHostedVoiceRequest(request_id=uuid4(), profile_id=profile_id,
+                    voice_version=job_id, consent_revision=revision, model_revision=model,
+                    text=segment, language=language, reference_wav_base64=reference,
+                    energy=delivery.energy if delivery else .5)
+                next_check = 0.0
+                async with aclosing(self.client.stream_pcm(request, client=client)) as frames:
+                    async for frame in frames:
+                        now = asyncio.get_running_loop().time()
+                        if now >= next_check:
+                            await asyncio.to_thread(self.references.validate, profile_id=profile_id, job_id=job_id)
+                            next_check = now + 1
+                        started = True
+                        yield frame
+                await asyncio.to_thread(self.references.validate, profile_id=profile_id, job_id=job_id)
+        except VoiceStreamUnsupported:
+            if started:
+                raise VoiceStreamError("Voice stream became unavailable after playback started") from None
+            # File-only engines use the same profile, voice version and authorized call.
+            with await self.synthesize(
+                profile_id=profile_id, job_id=job_id, text=text, language=language, delivery=delivery,
+            ) as output, wave.open(output, "rb") as wav:
+                rate = wav.getframerate()
+                length = wav.getnframes()
+                if (rate not in PCM_RATES or wav.getnchannels() != 1 or wav.getsampwidth() != 2
+                        or not 0 < length <= rate * 90):
+                    raise VoiceStreamError("Unexpected voice output format")
+                pcm = wav.readframes(length)
+                if len(pcm) != length * 2:
+                    raise VoiceStreamError("Incomplete voice output")
+            yield rate, pcm

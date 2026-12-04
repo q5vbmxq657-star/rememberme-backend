@@ -366,3 +366,48 @@ def test_upload_distinguishes_analysis_outage_from_invalid_source(monkeypatch, u
         ))
     assert raised.value.status_code == expected_status
     assert storage.delete_asset.call_count == (0 if was_existing else 1)
+
+
+def test_upload_size_limit_is_not_a_server_outage(monkeypatch):
+    from fastapi import HTTPException
+    from app.routes import avatar_media
+    from app.services.avatar_media_storage_service import AvatarMediaUploadLimitError
+
+    storage = Mock()
+    storage.upload = AsyncMock(side_effect=AvatarMediaUploadLimitError(52_428_800))
+    monkeypatch.setattr(avatar_media, "AvatarMediaStorageService", lambda: storage)
+    monkeypatch.setattr(avatar_media, "require_profile_access", Mock())
+    with pytest.raises(HTTPException) as raised:
+        asyncio.run(avatar_media.upload_avatar_media(
+            request=SimpleNamespace(base_url="https://stay.test"),
+            profile_id=str(uuid4()), asset_type="image", title="Photo",
+            upload_id=None, file=Mock(), principal=Mock(),
+        ))
+    assert raised.value.status_code == 413
+    storage.delete_asset.assert_not_called()
+
+
+def test_profile_revocation_during_upload_blocks_publishing(monkeypatch):
+    from fastapi import HTTPException
+    from app.routes import avatar_media
+
+    storage = Mock()
+    storage.upload = AsyncMock(return_value=SimpleNamespace(
+        asset_id="asset", was_existing=False, content_type="image/png"))
+    storage.get_metadata.return_value = SimpleNamespace(storage_path="/unused")
+    analyzer = Mock()
+    bridge = Mock()
+    authorization = Mock(side_effect=[None, HTTPException(404, "Profile not found.")])
+    monkeypatch.setattr(avatar_media, "AvatarMediaStorageService", lambda: storage)
+    monkeypatch.setattr(avatar_media, "AvatarMediaAnalysisService", lambda: analyzer)
+    monkeypatch.setattr(avatar_media, "AvatarMediaEvidenceBridgeService", bridge)
+    monkeypatch.setattr(avatar_media, "require_profile_access", authorization)
+    with pytest.raises(HTTPException) as raised:
+        asyncio.run(avatar_media.upload_avatar_media(
+            request=SimpleNamespace(base_url="https://stay.test"),
+            profile_id=str(uuid4()), asset_type="image", title="Photo",
+            upload_id=None, file=Mock(), principal=Mock(),
+        ))
+    assert raised.value.status_code == 404
+    storage.delete_asset.assert_called_once_with("asset")
+    bridge.assert_not_called()

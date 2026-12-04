@@ -1,6 +1,7 @@
 import os
 from collections.abc import Callable
 from openai import AsyncOpenAI
+from starlette.concurrency import run_in_threadpool
 
 
 class VoiceRecordingTooLargeError(ValueError):
@@ -55,13 +56,13 @@ class OpenAIVoiceService:
             timeout=45.0,
             max_retries=0,
         ) as client:
-            authorize()
+            await run_in_threadpool(authorize)
             transcript = await client.audio.transcriptions.create(
                 model=self.transcribe_model,
                 file=(f"recording{rememberme_stt_suffix}", content),
             )
 
-        authorize()
+        await run_in_threadpool(authorize)
         return {
             "text": transcript.text,
             "diagnostic": {

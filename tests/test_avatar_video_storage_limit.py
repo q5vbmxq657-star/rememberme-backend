@@ -1,11 +1,14 @@
 import asyncio
+from io import BytesIO
+from threading import get_ident
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from fastapi import UploadFile
+from starlette.datastructures import Headers
 
-from app.services.avatar_media_storage_service import AvatarMediaStorageService
+from app.services.avatar_media_storage_service import AvatarMediaStorageService, AvatarMediaUploadLimitError
 
 
 def storage(tmp_path, monkeypatch, cap='12'):
@@ -19,8 +22,15 @@ def storage(tmp_path, monkeypatch, cap='12'):
 @pytest.mark.parametrize('asset_type', ['video', 'training_sample'])
 def test_training_video_accepts_exact_cap_in_small_chunks(tmp_path, monkeypatch, asset_type):
     service = storage(tmp_path, monkeypatch)
-    upload = SimpleNamespace(filename='test.mp4', content_type='video/mp4',
-        read=AsyncMock(side_effect=[b'1234', b'5678', b'9012', b'']))
+    event_thread = get_ident()
+
+    class ChunkedUpload(BytesIO):
+        def read(self, size):
+            assert get_ident() != event_thread
+            return super().read(min(4, size))
+
+    upload = UploadFile(file=ChunkedUpload(b'123456789012'), filename='test.mp4',
+                        headers=Headers({'content-type': 'video/mp4'}))
     result = asyncio.run(service.upload(str(uuid4()), asset_type, 'Test', upload))
     assert result.size_bytes == 12
 
@@ -35,9 +45,9 @@ def test_training_video_accepts_exact_cap_in_small_chunks(tmp_path, monkeypatch,
 ])
 def test_streaming_overflow_uses_correct_limit_and_leaves_no_file(tmp_path, monkeypatch, asset_type, mime, filename, cap):
     service = storage(tmp_path, monkeypatch)
-    upload = SimpleNamespace(filename=filename, content_type=mime,
-        read=AsyncMock(side_effect=[b'x' * cap, b'x', b'']))
-    with pytest.raises(RuntimeError, match=rf'{cap} bytes'):
+    upload = UploadFile(file=BytesIO(b'x' * (cap + 1)), filename=filename,
+                        headers=Headers({'content-type': mime}))
+    with pytest.raises(AvatarMediaUploadLimitError, match=rf'{cap} bytes'):
         asyncio.run(service.upload(str(uuid4()), asset_type, 'Test', upload))
     assert not [path for path in tmp_path.rglob('*') if path.is_file()]
 

@@ -107,6 +107,27 @@ def test_model_errors_are_redacted():
         assert "private voice" not in result.text
 
 
+def test_pcm_route_preserves_identity_and_legacy_runtime_declines_streaming():
+    class Streaming(Engine):
+        async def stream_pcm(self, request):
+            self.requests.append(request)
+            yield 24000, b"\x01\x02"
+            yield 24000, b"\x03\x04"
+
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    data = payload()
+    with TestClient(create_app(engine_factory=Streaming, token=TOKEN)) as client:
+        assert client.post("/v1/synthesize/stream", json=data).status_code == 401
+        response = client.post("/v1/synthesize/stream", json=data, headers=headers)
+        assert response.status_code == 200
+        assert response.headers["X-STAY-Voice-Version"] == data["voice_version"]
+        assert response.headers["X-STAY-Model-Revision"] == REVISION
+        assert [json.loads(line) for line in response.iter_lines()] == [
+            {"rate": 24000, "pcm": "AQI="}, {"rate": 24000, "pcm": "AwQ="}, {"end": True}]
+    with TestClient(create_app(engine_factory=Engine, token=TOKEN)) as client:
+        assert client.post("/v1/synthesize/stream", json=data, headers=headers).status_code == 501
+
+
 def test_busy_worker_rejects_parallel_inference_and_recovers():
     entered = threading.Event()
     release = threading.Event()

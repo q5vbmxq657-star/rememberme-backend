@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
-from starlette.types import Send
+from starlette.types import Receive, Scope, Send
 from anyio import CancelScope
 
 from app.schemas.streaming_memory import StreamingMemoryChatRequest
@@ -13,7 +13,7 @@ from app.security.user_auth import (
 )
 from app.services.memory_chat_retrieval_service import MemoryChatRetrievalService
 from app.services.pgvector_memory_service import PGVectorStaleIndexError
-from app.services.streaming_memory_service import StreamingMemoryService
+from app.services.streaming_memory_service import StreamingMemoryService, encode_memory_event
 from app.services.memory_conversation_history import MemoryConversationHistoryService
 from app.services.chat_usage import ChatUsage
 from app.services.conversation_usage import conversation_usage
@@ -24,6 +24,19 @@ retrieval_service = MemoryChatRetrievalService()
 
 
 class _ClosingMemoryStreamingResponse(StreamingResponse):
+    def __init__(self, content, *, usage=None, **options):
+        super().__init__(content, **options)
+        self.usage = usage
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Headers can fail before the body generator enters its try block.
+            if self.usage is not None:
+                with CancelScope(shield=True):
+                    await run_in_threadpool(self.usage.finish, completed=False)
+
     async def stream_response(self, send: Send) -> None:
         try:
             await super().stream_response(send)
@@ -59,6 +72,7 @@ def stream_memory_chat(
         usage.reserve()
         return _ClosingMemoryStreamingResponse(
             _authorized_events(enriched_request, history=history, context=context, authorize=authorize, usage=usage),
+            usage=usage,
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache, no-transform",
@@ -78,11 +92,11 @@ def stream_memory_chat(
 
 
 async def _authorized_events(request, *, history, context, authorize, usage=None):
-    service = StreamingMemoryService()
+    service = None
     events = None
     source = None
-    completed = False
     try:
+        service = await run_in_threadpool(StreamingMemoryService)
         source = service.stream_response(request, authorize=authorize)
         events = history.stream_events(source, context=context, request=request, authorize=authorize)
         await run_in_threadpool(authorize)
@@ -93,15 +107,14 @@ async def _authorized_events(request, *, history, context, authorize, usage=None
             await run_in_threadpool(authorize)
             if event.startswith("event: done\n") and usage is not None:
                 await run_in_threadpool(usage.finish, completed=True)
-                completed = True
             yield event
     except (HTTPException, PGVectorStaleIndexError):
-        yield service._event("error", {
+        yield encode_memory_event("error", {
             "status": "failed",
             "message": "This conversation is no longer available.",
         })
     except Exception:
-        yield service._event("error", {
+        yield encode_memory_event("error", {
             "status": "failed",
             "message": "We could not complete that response. Please try again.",
         })
@@ -116,11 +129,8 @@ async def _authorized_events(request, *, history, context, authorize, usage=None
                     if source is not None:
                         await run_in_threadpool(source.close)
                 finally:
-                    try:
+                    if service is not None:
                         await run_in_threadpool(service.close)
-                    finally:
-                        if usage is not None and not completed:
-                            await run_in_threadpool(usage.finish, completed=False)
 
 
 def _authorized_profile_id(

@@ -19,7 +19,7 @@ from test_voice_clone_upload_limits import configure, submit, upload
 
 @pytest.fixture(autouse=True)
 def paid_voice_account(monkeypatch):
-    monkeypatch.setattr("app.services.free_voice_trial.voice_version_for_account",
+    monkeypatch.setattr(routes, "voice_version_for_account",
                         lambda principal, version: version)
 
 
@@ -214,9 +214,45 @@ def test_status_preserves_atomic_pending_and_active_voice_snapshot(monkeypatch):
                 "pending_training": {"status": "submitted", "job_id": str(uuid4())}}
     service.status_for_profile = Mock(return_value=snapshot)
     response = asyncio.run(routes.profile_voice_status(profile, principal=object()))
-    assert json.loads(response.body) == snapshot
+    assert json.loads(response.body) == {**snapshot, "trained_voice_in_plan": True}
     service.status_for_profile.assert_called_once_with(profile)
     assert response.headers["cache-control"] == "no-store"
+
+
+def test_verification_provider_outage_does_not_hide_active_voice(monkeypatch):
+    profile, service = configure(monkeypatch)
+    snapshot = {"profile_id": str(profile), "voice_ready": True, "active_voice_version": "version-2",
+                "pending_training": {"status": "verification_required", "requires_verification": True}}
+    service.status_for_profile = Mock(return_value=snapshot)
+    service.refresh_voice_verification = AsyncMock(side_effect=httpx.ConnectError("private"))
+    response = asyncio.run(routes.profile_voice_status(profile, principal=object()))
+    assert json.loads(response.body) == {**snapshot, "trained_voice_in_plan": True}
+    assert service.status_for_profile.call_count == 2
+    service.refresh_voice_verification.assert_awaited_once_with(profile)
+
+
+def test_free_status_keeps_training_ready_but_separates_plan_access(monkeypatch):
+    profile, service = configure(monkeypatch)
+    version = str(uuid4())
+    service.status_for_profile = Mock(return_value={
+        "profile_id": str(profile), "voice_ready": True, "active_voice_version": version,
+    })
+    monkeypatch.setattr(routes, "voice_version_for_account", lambda *_: "generic")
+    response = asyncio.run(routes.profile_voice_status(profile, principal=object()))
+    assert json.loads(response.body) == {
+        "profile_id": str(profile), "voice_ready": True, "active_voice_version": version,
+        "trained_voice_in_plan": False,
+    }
+
+
+def test_verification_permission_change_is_not_treated_as_provider_outage(monkeypatch):
+    profile, service = configure(monkeypatch)
+    service.status_for_profile = Mock(return_value={
+        "pending_training": {"requires_verification": True}})
+    service.refresh_voice_verification = AsyncMock(side_effect=HTTPException(409, "Consent changed."))
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(routes.profile_voice_status(profile, principal=object()))
+    assert caught.value.status_code == 409
 
 
 def test_audio_analysis_outage_is_retryable_not_bad_recording(monkeypatch):

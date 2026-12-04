@@ -1,5 +1,6 @@
 from uuid import UUID
 from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException
+from starlette.concurrency import run_in_threadpool
 from app.security.profile_authorization import require_profile_access
 from app.security.purpose_authorization import require_profile_purposes
 from app.security.user_auth import AuthenticatedSessionPrincipal, require_authenticated_principal
@@ -15,15 +16,19 @@ async def transcribe_audio(
     principal: AuthenticatedSessionPrincipal = Depends(require_authenticated_principal),
 ):
     try:
-        require_profile_access(principal=principal, profile_id=profile_id)
-        consent = require_profile_purposes(profile_id, {"memory_context"})
-        def authorize():
+        def authorize_profile(expected_revision=None):
             require_profile_access(principal=principal, profile_id=profile_id)
-            require_profile_purposes(profile_id, {"memory_context"}, expected_revision=consent.revision)
+            return require_profile_purposes(profile_id, {"memory_context"},
+                                            expected_revision=expected_revision)
+
+        consent = await run_in_threadpool(authorize_profile)
+
+        def authorize():
+            authorize_profile(consent.revision)
+
         service = OpenAIVoiceService()
         result = await service.transcribe(file, authorize=authorize)
-        require_profile_access(principal=principal, profile_id=profile_id)
-        require_profile_purposes(profile_id, {"memory_context"}, expected_revision=consent.revision)
+        await run_in_threadpool(authorize)
         return result
     except HTTPException:
         raise

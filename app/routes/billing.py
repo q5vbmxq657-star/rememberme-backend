@@ -15,6 +15,7 @@ from psycopg.rows import dict_row
 from appstoreserverlibrary.models.NotificationTypeV2 import NotificationTypeV2
 from appstoreserverlibrary.api_client import AppStoreServerAPIClient, APIException
 from appstoreserverlibrary.models.Status import Status
+from appstoreserverlibrary.models.Environment import Environment
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from cryptography.hazmat.primitives.asymmetric import ec
 
@@ -37,6 +38,7 @@ class VoiceCreditStart(BaseModel):
     profile_id: UUID
     conversation_id: UUID
     funding: Literal["personal", "family", "automatic"]
+    voice_preference: Literal["automatic", "generic"] | None = None
 
 
 @router.post("/voice-calls")
@@ -92,7 +94,8 @@ def confirm_current_purchase(client, verifier, evidence, *, now):
     if response is None:
         raise HTTPException(503, "Purchase confirmation is pending. Please try again.")
     if (response.environment != verifier.environment or response.bundleId != verifier.bundle_id
-            or response.appAppleId != verifier.app_apple_id):
+            or (response.appAppleId != verifier.app_apple_id
+                and not (verifier.environment == Environment.SANDBOX and response.appAppleId is None))):
         raise InvalidPurchaseEvidence("Subscription status does not match this app")
     matches = [item for group in (response.data or []) for item in (group.lastTransactions or [])
                if item.originalTransactionId == evidence.original_transaction_id]

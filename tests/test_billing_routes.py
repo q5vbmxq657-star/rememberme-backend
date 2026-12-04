@@ -235,6 +235,20 @@ def test_current_paid_purchase_is_checked_with_apple(current_purchase):
     assert billing.confirm_current_purchase(client, verifier, evidence, now=now) == evidence
 
 
+def test_sandbox_status_accepts_missing_numeric_app_identifier(current_purchase):
+    client, verifier, evidence, response, _, now = current_purchase
+    response.appAppleId = None
+    assert billing.confirm_current_purchase(client, verifier, evidence, now=now) == evidence
+
+
+def test_production_status_requires_numeric_app_identifier(current_purchase):
+    client, verifier, evidence, response, _, now = current_purchase
+    response.environment = verifier.environment = Environment.PRODUCTION
+    response.appAppleId = None
+    with pytest.raises(billing.InvalidPurchaseEvidence):
+        billing.confirm_current_purchase(client, verifier, evidence, now=now)
+
+
 def test_empty_apple_status_is_retryable(current_purchase):
     client, verifier, evidence, _, _, now = current_purchase
     client.get_all_subscription_statuses = lambda _: None

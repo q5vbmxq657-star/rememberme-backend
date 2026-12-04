@@ -13,6 +13,10 @@ from app.services.memory_conversation_prompt_builder import MemoryConversationPr
 logger = logging.getLogger(__name__)
 
 
+def encode_memory_event(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
 class StreamingMemoryService:
     def __init__(self):
         self.client = make_memory_chat_openai_client()
@@ -45,7 +49,7 @@ class StreamingMemoryService:
         authorize()
         emotional_mode = request.emotional_mode or assessment.recommended_mode
 
-        yield self._event(
+        yield encode_memory_event(
             "metadata",
             {
                 "status": "started",
@@ -65,8 +69,8 @@ class StreamingMemoryService:
 
         if emotional_mode == "crisis_redirect":
             first_delta_ms = round((perf_counter() - started_at) * 1000, 3)
-            yield self._event("delta", {"text": self._crisis_response(request.user_message)})
-            yield self._event("done", {"status": "completed", "mode": emotional_mode,
+            yield encode_memory_event("delta", {"text": self._crisis_response(request.user_message)})
+            yield encode_memory_event("done", {"status": "completed", "mode": emotional_mode,
                 "timing_ms": {"assessment": assessment_ms, "first_delta": first_delta_ms,
                               "total": round((perf_counter() - started_at) * 1000, 3)}})
             return
@@ -118,7 +122,7 @@ class StreamingMemoryService:
                         # authorization round-trip for every model token while
                         # retaining immediate first-text feedback.
                         if request.channel != "voice" or first_text or len(pending_text) >= 80:
-                            yield self._event("delta", {"text": pending_text})
+                            yield encode_memory_event("delta", {"text": pending_text})
                             pending_text = ""
                 elif event_type == "response.completed":
                     if not emitted_text:
@@ -126,9 +130,9 @@ class StreamingMemoryService:
                     stream.close()
                     stream = None
                     if pending_text:
-                        yield self._event("delta", {"text": pending_text})
+                        yield encode_memory_event("delta", {"text": pending_text})
                         pending_text = ""
-                    yield self._event(
+                    yield encode_memory_event(
                         "done",
                         {"status": "completed", "mode": emotional_mode,
                          "timing_ms": {"assessment": assessment_ms, "first_delta": first_delta_ms,
@@ -142,7 +146,7 @@ class StreamingMemoryService:
         except Exception as error:
             logger.error("memory_generation_failed error_type=%s elapsed_ms=%.0f",
                          type(error).__name__, (perf_counter() - started_at) * 1000)
-            yield self._event(
+            yield encode_memory_event(
                 "error",
                 {
                     "status": "failed",
@@ -176,7 +180,3 @@ class StreamingMemoryService:
             "I’m sorry this hurts so much. Please do not stay alone with it: call someone "
             "you trust now, or your local emergency number if you may be in immediate danger."
         )
-
-    @staticmethod
-    def _event(event: str, data: dict) -> str:
-        return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"

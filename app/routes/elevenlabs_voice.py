@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import aclosing
 from typing import List
 from uuid import UUID
 
@@ -12,6 +13,7 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Request,
     Response,
     UploadFile,
     status,
@@ -24,6 +26,9 @@ from app.services.digital_human_profile_repository import DigitalHumanProfileRep
 from app.services.avatar_media_analysis_service import AvatarMediaAnalysisUnavailableError
 from pydantic import BaseModel, Field
 from app.schemas.voice_delivery import VoiceDelivery
+from app.services.conversation_usage import VoiceTurnUsage
+from app.services.free_voice_trial import voice_version_for_account
+from app.services.voice_pcm_stream import PCM_MEDIA_TYPE, VoiceStreamError, VoiceStreamUnsupported, pcm_lines
 
 from app.services.elevenlabs_voice_service import (
     ElevenLabsVoiceConflictError,
@@ -34,6 +39,7 @@ from app.services.elevenlabs_voice_service import (
     VoiceCloneSample,
 )
 from app.security.profile_authorization import require_profile_access
+from app.security.purpose_authorization import require_profile_purposes
 from app.security.user_auth import (
     AuthenticatedSessionPrincipal,
     require_authenticated_principal,
@@ -55,6 +61,72 @@ class ProfileVoiceTTSRequest(BaseModel):
     delivery: VoiceDelivery | None = None
     voice_version: str | None = Field(default=None, min_length=1, max_length=100)
     language: str | None = Field(default=None, min_length=2, max_length=12)
+
+
+class CallVoiceStreamRequest(ProfileVoiceTTSRequest):
+    request_id: UUID
+    voice_call_id: UUID
+    conversation_id: UUID
+    voice_version: str = Field(min_length=1, max_length=100)
+
+
+@router.post("/tts/stream")
+async def stream_call_voice(
+    body: CallVoiceStreamRequest,
+    request: Request,
+    principal: AuthenticatedSessionPrincipal = Depends(require_authenticated_principal),
+):
+    if not body.text.strip():
+        raise HTTPException(422, "Speech text is empty.")
+    usage = VoiceTurnUsage(principal, body)
+    purposes = {"memory_context"} if body.voice_version == "generic" else {"memory_context", "voice_synthesis"}
+
+    async def verify():
+        await run_in_threadpool(require_profile_access, principal=principal, profile_id=body.profile_id)
+        await run_in_threadpool(usage.reserve, voice_version=body.voice_version)
+        await run_in_threadpool(require_profile_purposes, body.profile_id, purposes)
+
+    try:
+        await verify()
+    except psycopg.Error:
+        raise HTTPException(503, "The voice call could not be verified.") from None
+
+    async def frames():
+        sent = False
+        try:
+            async with asyncio.timeout(45):
+                service = await run_in_threadpool(ElevenLabsVoiceService)
+                next_check = 0.0
+                async with aclosing(service.stream_for_profile(
+                    client=request.app.state.voice_http, profile_id=body.profile_id, text=body.text,
+                    voice_version=body.voice_version, language=body.language, delivery=body.delivery,
+                )) as stream, aclosing(pcm_lines(stream)) as lines:
+                    async for line in lines:
+                        now = asyncio.get_running_loop().time()
+                        if now >= next_check:
+                            await verify()
+                            next_check = now + 1
+                        yield line
+                        sent = True
+        except VoiceStreamUnsupported:
+            if not sent:
+                yield b'{"error":"unsupported"}\n'
+        except HTTPException as error:
+            yield (b'{"error":"unavailable"}\n' if error.status_code >= 500
+                   else b'{"error":"authorization"}\n')
+        except (ElevenLabsVoiceConflictError, StaleVoiceTrainingError):
+            yield b'{"error":"authorization"}\n'
+        except (VoiceStreamError, httpx.HTTPError, psycopg.Error, ElevenLabsVoiceError,
+                DigitalHumanProfileRepositoryError, ValueError, TimeoutError):
+            yield b'{"error":"unavailable"}\n'
+
+    return StreamingResponse(frames(), media_type=PCM_MEDIA_TYPE, headers={
+        "Cache-Control": "no-store, no-transform",
+        "X-Accel-Buffering": "no",
+        "X-STAY-Request-ID": str(body.request_id),
+        "X-STAY-Profile-ID": str(body.profile_id),
+        "X-STAY-Voice-Version": body.voice_version,
+    })
 
 
 @router.get("/health")
@@ -224,8 +296,16 @@ async def profile_voice_status(
         service = await run_in_threadpool(ElevenLabsVoiceService)
         result = await run_in_threadpool(service.status_for_profile, profile_id)
         if (result.get("pending_training") or {}).get("requires_verification") is True:
-            await service.refresh_voice_verification(profile_id)
+            try:
+                await service.refresh_voice_verification(profile_id)
+            except (ElevenLabsVoiceProviderError, httpx.HTTPError, TimeoutError):
+                # Provider availability does not change the stored active voice.
+                pass
             result = await run_in_threadpool(service.status_for_profile, profile_id)
+        if result.get("voice_ready") is True and result.get("active_voice_version"):
+            version = str(result["active_voice_version"])
+            allowed_version = await run_in_threadpool(voice_version_for_account, principal, version)
+            result = {**result, "trained_voice_in_plan": allowed_version == version}
         await run_in_threadpool(require_profile_access, principal=principal, profile_id=profile_id)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
     except (httpx.HTTPError, psycopg.Error, DigitalHumanProfileRepositoryError, ElevenLabsVoiceError, TimeoutError) as error:
@@ -244,7 +324,6 @@ async def synthesize_profile_voice(
     try:
         service = await run_in_threadpool(ElevenLabsVoiceService)
 
-        from app.services.free_voice_trial import voice_version_for_account
         selected_voice_version = await run_in_threadpool(
             voice_version_for_account, principal, request.voice_version)
 
@@ -305,12 +384,13 @@ async def delete_profile_voice(
         require_authenticated_principal
     ),
 ) -> Response:
-    require_profile_access(
+    await run_in_threadpool(
+        require_profile_access,
         principal=principal,
         profile_id=profile_id,
     )
     try:
-        service = ElevenLabsVoiceService()
+        service = await run_in_threadpool(ElevenLabsVoiceService)
 
         await service.delete_profile_voice(
             profile_id=profile_id

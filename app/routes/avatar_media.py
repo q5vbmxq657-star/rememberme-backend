@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from typing import Optional
 from uuid import UUID
 
@@ -15,6 +14,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import FileResponse, Response
+from starlette.concurrency import run_in_threadpool
 
 from app.security.profile_authorization import require_profile_access
 from app.security.user_auth import (
@@ -45,6 +45,7 @@ from app.services.avatar_media_evidence_bridge_service import (
 from app.services.avatar_media_storage_service import (
     AvatarMediaAssetNotFoundError,
     AvatarMediaStorageService,
+    AvatarMediaUploadLimitError,
 )
 
 
@@ -67,22 +68,29 @@ async def upload_avatar_media(
         require_authenticated_principal
     ),
 ) -> AvatarMediaUploadResponse:
-    storage_service = (
-        AvatarMediaStorageService()
-    )
+    try:
+        normalized_profile_id = str(UUID(profile_id))
+    except ValueError as error:
+        raise HTTPException(422, "profile_id must be a valid UUID.") from error
 
+    storage_service = None
     uploaded_asset_id: Optional[str] = None
     uploaded_asset_was_existing = False
 
-    try:
-        normalized_profile_id = str(
-            UUID(profile_id)
-        )
+    async def rollback_new_upload():
+        if storage_service is not None and uploaded_asset_id and not uploaded_asset_was_existing:
+            await run_in_threadpool(storage_service.delete_asset, uploaded_asset_id)
 
-        require_profile_access(
+    async def authorize():
+        await run_in_threadpool(
+            require_profile_access,
             principal=principal,
             profile_id=normalized_profile_id,
         )
+
+    try:
+        await authorize()
+        storage_service = await run_in_threadpool(AvatarMediaStorageService)
 
         request_base_url = str(
             request.base_url
@@ -106,15 +114,7 @@ async def upload_avatar_media(
             response.was_existing
         )
 
-        metadata = (
-            storage_service.get_metadata(
-                response.asset_id
-            )
-        )
-
-        bridge = (
-            AvatarMediaEvidenceBridgeService()
-        )
+        metadata = await run_in_threadpool(storage_service.get_metadata, response.asset_id)
 
         normalized_asset_type = (
             asset_type
@@ -122,7 +122,7 @@ async def upload_avatar_media(
             .lower()
         )
 
-        analysis = await asyncio.to_thread(
+        analysis = await run_in_threadpool(
             AvatarMediaAnalysisService().analyze,
             storage_path=metadata.storage_path,
             asset_type=normalized_asset_type,
@@ -147,37 +147,23 @@ async def upload_avatar_media(
         else:
             response.face_analysis = None
 
+        await authorize()
         if normalized_asset_type not in {
             "memory_image",
             "memory_video",
         }:
-            bridge.persist_uploaded_media(
-                metadata=metadata,
-                analysis=analysis,
-            )
+            def persist_upload():
+                AvatarMediaEvidenceBridgeService().persist_uploaded_media(metadata=metadata, analysis=analysis)
+
+            await run_in_threadpool(persist_upload)
 
         return response
 
-    except ValueError as error:
-        if uploaded_asset_id and not uploaded_asset_was_existing:
-            storage_service.delete_asset(
-                uploaded_asset_id
-            )
-
-        raise HTTPException(
-            status_code=(
-                status.HTTP_422_UNPROCESSABLE_ENTITY
-            ),
-            detail=(
-                "profile_id must be a valid UUID."
-            ),
-        ) from error
+    except AvatarMediaUploadLimitError as error:
+        raise HTTPException(413, error.user_message) from error
 
     except AvatarMediaEvidenceBridgeError as error:
-        if uploaded_asset_id and not uploaded_asset_was_existing:
-            storage_service.delete_asset(
-                uploaded_asset_id
-            )
+        await rollback_new_upload()
 
         raise HTTPException(
             status_code=(
@@ -187,10 +173,7 @@ async def upload_avatar_media(
         ) from error
 
     except AvatarMediaAnalysisError as error:
-        if uploaded_asset_id and not uploaded_asset_was_existing:
-            storage_service.delete_asset(
-                uploaded_asset_id
-            )
+        await rollback_new_upload()
 
         raise HTTPException(
             status_code=(
@@ -202,10 +185,7 @@ async def upload_avatar_media(
         ) from error
 
     except AvatarEvidenceRepositoryError as error:
-        if uploaded_asset_id and not uploaded_asset_was_existing:
-            storage_service.delete_asset(
-                uploaded_asset_id
-            )
+        await rollback_new_upload()
 
         raise HTTPException(
             status_code=(
@@ -218,13 +198,11 @@ async def upload_avatar_media(
         ) from error
 
     except HTTPException:
+        await rollback_new_upload()
         raise
 
     except Exception as error:
-        if uploaded_asset_id and not uploaded_asset_was_existing:
-            storage_service.delete_asset(
-                uploaded_asset_id
-            )
+        await rollback_new_upload()
 
         raise HTTPException(
             status_code=(

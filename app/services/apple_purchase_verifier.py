@@ -65,6 +65,11 @@ class ApplePurchaseVerifier:
         self.verifier = SignedDataVerifier(root_certificates, True, self.environment,
                                            bundle_id, app_apple_id)
 
+    def matches_app_identity(self, data):
+        return (data.bundleId == self.bundle_id and data.environment == self.environment
+                and (data.appAppleId == self.app_apple_id
+                     or (self.environment == Environment.SANDBOX and data.appAppleId is None)))
+
     def verify_notification(self, signed_notification: str, *, now: datetime):
         """Authenticate the envelope before deciding which event handler may run."""
         if now.tzinfo is None or now.utcoffset() is None:
@@ -76,8 +81,7 @@ class ApplePurchaseVerifier:
             event = self.verifier.verify_and_decode_notification(signed_notification)
             data = event.data
             if (event.version != "2.0" or data is None
-                    or data.bundleId != self.bundle_id or data.environment != self.environment
-                    or data.appAppleId != self.app_apple_id
+                    or not self.matches_app_identity(data)
                     or type(event.signedDate) is not int or event.signedDate <= 0
                     or event.signedDate > int(now.timestamp() * 1000)):
                 raise InvalidPurchaseEvidence("Notification does not match this app")
@@ -101,8 +105,7 @@ class ApplePurchaseVerifier:
                     {NotificationTypeV2.REFUND, NotificationTypeV2.REVOKE}):
                 raise InvalidPurchaseEvidence("This event requires subscription reconciliation")
             data = notification.data
-            if (data is None or data.bundleId != self.bundle_id or data.environment != self.environment
-                    or data.appAppleId != self.app_apple_id):
+            if data is None or not self.matches_app_identity(data):
                 raise InvalidPurchaseEvidence("Notification does not match this app")
             transaction = self.verifier.verify_and_decode_signed_transaction(data.signedTransactionInfo)
             if (transaction.bundleId != self.bundle_id or transaction.environment != self.environment

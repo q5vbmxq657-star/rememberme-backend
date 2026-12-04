@@ -71,6 +71,24 @@ def test_test_notification_requires_verified_envelope(evidence):
     verifier.verifier.verify_and_decode_signed_transaction.assert_not_called()
 
 
+@pytest.mark.parametrize("environment,app_id,accepted", [
+    (Environment.SANDBOX, None, True), (Environment.SANDBOX, 123, True),
+    (Environment.SANDBOX, 456, False), (Environment.PRODUCTION, None, False),
+    (Environment.PRODUCTION, 123, True), (Environment.PRODUCTION, 456, False),
+])
+def test_notification_app_identifier_is_optional_only_in_sandbox(evidence, environment, app_id, accepted):
+    verifier, payload, notification, now = notification_fixture(evidence)
+    verifier.environment = environment
+    notification.data.environment = environment
+    notification.data.appAppleId = app_id
+    payload.environment = environment
+    if accepted:
+        assert verifier.verify_revocation("signed", now=now).transaction_id == "123"
+    else:
+        with pytest.raises(InvalidPurchaseEvidence):
+            verifier.verify_revocation("signed", now=now)
+
+
 def test_delayed_paid_period_is_only_accepted_for_reconciliation(evidence):
     verifier, payload, account, now, _ = evidence
     payload.expiresDate = int(now.timestamp() * 1000) - 1

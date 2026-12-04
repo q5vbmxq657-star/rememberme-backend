@@ -74,6 +74,36 @@ def service_with(repository: FakeRepository) -> ElevenLabsVoiceService:
     return service
 
 
+@pytest.mark.parametrize("training_provider", ["elevenlabs", "stay_voice", "unconfigured"])
+def test_status_is_independent_of_future_training_configuration(monkeypatch, training_provider):
+    monkeypatch.setenv("STAY_VOICE_TRAINING_PROVIDER", training_provider)
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    monkeypatch.delenv("ELEVENLABS_DEFAULT_VOICE_ID", raising=False)
+    profile = profile_with_personalized_voice()
+    repository = Mock()
+    repository.get_voice_status_snapshot.return_value = ({
+        "profile_id": profile.profile_id, "voice_provider": "stay_voice",
+        "voice_id": "existing-voice", "voice_training_job_id": "existing-job",
+        "voice_training_status": "ready", "consent_verified": True,
+    }, None)
+    service = ElevenLabsVoiceService(repository)
+
+    result = service.status_for_profile(profile.profile_id)
+
+    assert result["voice_ready"] is True
+    assert result["active_voice_version"] == "existing-job"
+
+
+def test_missing_elevenlabs_key_fails_before_network_request(monkeypatch):
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    client = Mock(side_effect=AssertionError("No provider request is allowed"))
+    monkeypatch.setattr("app.services.elevenlabs_voice_service.httpx.AsyncClient", client)
+    service = ElevenLabsVoiceService(Mock())
+    with pytest.raises(ElevenLabsVoiceProviderError):
+        asyncio.run(service.synthesize(text="Hello", voice_id="existing-voice"))
+    client.assert_not_called()
+
+
 def test_personalized_synthesis_reports_personalized_mode(valid_voice_consent):
     profile = profile_with_personalized_voice()
     repository = FakeRepository(profile)

@@ -2,6 +2,7 @@
 from fastapi import HTTPException
 from app.services.chat_usage import ChatUsage
 from app.services.family_repository import FamilyRepository
+from app.services.plan_access import effective_plan
 
 
 class VoiceTurnUsage:
@@ -9,10 +10,10 @@ class VoiceTurnUsage:
         self.principal = principal
         self.request = request
 
-    def reserve(self):
+    def reserve(self, *, voice_version=None):
         request = self.request
         with FamilyRepository().transaction(self.principal) as db:
-            row = db.execute("""SELECT r.call_id FROM family_credit_reservations r
+            row = db.execute("""SELECT r.call_id, r.voice_version FROM family_credit_reservations r
                 WHERE r.call_id=%s AND r.member_id=%s AND r.auth_session_id=%s
                   AND r.profile_id=%s::uuid AND r.conversation_id=%s
                   AND r.mode='voice' AND r.settled_at IS NULL AND r.expires_at>NOW()
@@ -25,6 +26,12 @@ class VoiceTurnUsage:
                     self.principal.user.user_id, self.principal.user.user_id)).fetchone()
             if not row:
                 raise HTTPException(409, "This voice call is no longer active. Start a new call.")
+            if voice_version is not None:
+                # Existing clients without a pinned version still need a valid lease and plan.
+                if row["voice_version"] is not None and row["voice_version"] != voice_version:
+                    raise HTTPException(409, "The selected voice does not match this call.")
+                if voice_version != "generic" and effective_plan(db, self.principal.user.user_id) == "free":
+                    raise HTTPException(403, "The selected voice is not included in this plan.")
 
     def finish(self, *, completed):
         # Voice is accounted by the call reservation, never by the chat allowance.

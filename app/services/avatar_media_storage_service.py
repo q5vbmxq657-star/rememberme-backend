@@ -20,6 +20,7 @@ from urllib.parse import urlsplit, urlunsplit
 from urllib.parse import urljoin
 
 from fastapi import UploadFile
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from app.security.purpose_authorization import require_profile_purposes
 
@@ -34,6 +35,17 @@ from app.schemas.avatar_media import (
 
 class AvatarMediaAssetNotFoundError(RuntimeError):
     """The metadata scan completed and the requested asset does not exist."""
+
+
+class AvatarMediaUploadLimitError(RuntimeError):
+    """The upload exceeds the size limit for its media type."""
+
+    def __init__(self, limit: int):
+        self.user_message = (
+            f"Uploaded media exceeds the {limit / 1_000_000:g} MB "
+            f"limit ({limit} bytes). Choose a smaller file."
+        )
+        super().__init__(self.user_message)
 
 
 class AvatarMediaStorageConfigurationError(
@@ -220,6 +232,21 @@ class AvatarMediaStorageService:
         base_url: Optional[str] = None,
         upload_id: Optional[str] = None,
     ) -> AvatarMediaUploadResponse:
+        # Starlette has already spooled the multipart file, so storage can use
+        # one worker for the buffered copy, fsync, and atomic metadata commit.
+        return await run_in_threadpool(
+            self._store_upload, profile_id, asset_type, title, file, base_url, upload_id,
+        )
+
+    def _store_upload(
+        self,
+        profile_id: str,
+        asset_type: str,
+        title: str,
+        file: UploadFile,
+        base_url: Optional[str],
+        upload_id: Optional[str],
+    ) -> AvatarMediaUploadResponse:
         self._validate_profile_id(
             profile_id
         )
@@ -287,7 +314,7 @@ class AvatarMediaStorageService:
                 "xb"
             ) as output:
                 while True:
-                    chunk = await file.read(
+                    chunk = file.file.read(
                         1024 * 1024
                     )
 
@@ -302,10 +329,7 @@ class AvatarMediaStorageService:
                         size_bytes
                         > upload_limit
                     ):
-                        raise RuntimeError(
-                            f"Uploaded media exceeds the {upload_limit / 1_000_000:g} MB "
-                            f"limit ({upload_limit} bytes). Choose a smaller file."
-                        )
+                        raise AvatarMediaUploadLimitError(upload_limit)
 
                     output.write(
                         chunk

@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.schemas.self_hosted_voice import SelfHostedVoiceRequest
+from app.services.voice_pcm_stream import PCM_MEDIA_TYPE, VoiceStreamError, VoiceStreamUnsupported, read_pcm_lines
 
 
 class SelfHostedVoiceUnavailableError(Exception):
@@ -25,6 +26,23 @@ class SelfHostedVoiceClient:
             raise ValueError("Private HTTPS endpoint and credential required")
         self.base_url = base_url.rstrip("/")
         self.token = token
+
+    async def stream_pcm(self, request: SelfHostedVoiceRequest, *, client):
+        async with client.stream("POST", self.base_url + "/v1/synthesize/stream",
+            headers={"Authorization": f"Bearer {self.token}"},
+            content=request.model_dump_json(),
+        ) as response:
+            if response.status_code in {404, 501}:
+                raise VoiceStreamUnsupported("Runtime does not provide PCM streaming")
+            expected = {"X-STAY-Request-ID": str(request.request_id),
+                        "X-STAY-Profile-ID": str(request.profile_id),
+                        "X-STAY-Voice-Version": str(request.voice_version),
+                        "X-STAY-Model-Revision": request.model_revision}
+            if (response.status_code != 200 or response.headers.get("content-type") != PCM_MEDIA_TYPE
+                    or any(response.headers.get(key) != value for key, value in expected.items())):
+                raise VoiceStreamError("Voice stream identity could not be verified")
+            async for frame in read_pcm_lines(response):
+                yield frame
 
     async def verify_readiness(self, model_revision: str) -> None:
         try:

@@ -9,7 +9,11 @@ from app.services.memory_conversation_prompt_builder import MemoryConversationPr
 class OpenAIMemoryService:
     def __init__(self):
         self.client = make_memory_chat_openai_client()
-        self.orchestration = AIOrchestrationService()
+        try:
+            self.orchestration = AIOrchestrationService()
+        except BaseException:
+            self.client.close()
+            raise
 
     def generate_response(
         self, request: MemoryChatRequest, *, authorize: Callable[[], None]
