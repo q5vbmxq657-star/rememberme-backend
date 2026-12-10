@@ -35,6 +35,7 @@ from app.routes.elevenlabs_voice import router as elevenlabs_voice_router
 from app.routes.auth import router as auth_router
 from app.routes.profiles import router as profiles_router
 from app.routes.family import router as family_router
+from app.routes.family_links import router as family_links_router
 from app.routes.profile_erasure import router as profile_erasure_router
 from app.routes.podcast import public_router as podcast_public_router, router as podcast_router
 from app.security.client_auth import require_client_key
@@ -88,6 +89,7 @@ app.include_router(
 )
 app.include_router(podcast_router, prefix="/v1/podcast", tags=["podcast"], dependencies=authenticated)
 app.include_router(family_router, prefix="/v1/family", tags=["family"], dependencies=authenticated)
+app.include_router(family_links_router)
 app.include_router(podcast_public_router, prefix="/v1/public/podcast", tags=["podcast-public"])
 app.include_router(
     profiles_router,

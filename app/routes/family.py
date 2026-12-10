@@ -20,10 +20,32 @@ class FamilyCreate(BaseModel):
     display_name: str = Field(min_length=1, max_length=60)
 
 
-class FamilyJoin(BaseModel):
+class FamilyInvitationToken(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     code: str = Field(min_length=40, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class FamilyJoin(FamilyInvitationToken):
     display_name: str = Field(min_length=1, max_length=60)
+
+
+class RoomPassPublication(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    share_id: UUID
+    revision: int = Field(strict=True, ge=1, le=9223372036854775806)
+
+
+class RoomPassCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    family_id: UUID
+    recipient_id: UUID
+    publications: list[RoomPassPublication] = Field(min_length=1, max_length=50)
+
+    @model_validator(mode="after")
+    def unique_publications(self):
+        if len({item.share_id for item in self.publications}) != len(self.publications):
+            raise ValueError("Choose each shared memory once.")
+        return self
 
 
 class FamilyName(BaseModel):
@@ -45,9 +67,12 @@ class FamilyContent(BaseModel):
     kind: Literal["story", "photo", "video"]
     asset_id: UUID | None = None
     expected_revision: int = Field(strict=True, ge=0, le=9223372036854775806)
+    audience_user_ids: list[UUID] | None = Field(default=None, max_length=5)
 
     @model_validator(mode="after")
     def content_matches_kind(self):
+        if self.audience_user_ids is not None and len(set(self.audience_user_ids)) != len(self.audience_user_ids):
+            raise ValueError("Choose each recipient once.")
         if self.kind == "story" and (not self.text or self.asset_id is not None):
             raise ValueError("A story needs text and cannot reference media.")
         if self.kind != "story" and self.asset_id is None:
@@ -71,6 +96,35 @@ class FamilyCollaborationUpdate(ContentRevision):
     allows_family_edits: bool = Field(strict=True)
 
 
+class FamilyAudienceUpdate(ContentRevision):
+    family_id: UUID
+    audience_user_ids: list[UUID] = Field(max_length=5)
+
+    @model_validator(mode="after")
+    def unique_recipients(self):
+        if len(set(self.audience_user_ids)) != len(self.audience_user_ids):
+            raise ValueError("Choose each recipient once.")
+        return self
+
+
+class FocusedFamilyInvite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    share_id: UUID | None = None
+
+
+class SpaceContributor(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    family_id: UUID
+    enabled: bool = Field(strict=True)
+
+
+class MemoryContribution(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    share_id: UUID
+    expected_revision: int = Field(strict=True, ge=0, le=9223372036854775806)
+    text: str | None = Field(min_length=1, max_length=4000)
+
+
 def execute(principal, operation, *args):
     try:
         repository = FamilyRepository()
@@ -87,10 +141,11 @@ def snapshot(principal: AuthenticatedSessionPrincipal = Depends(require_authenti
 
 @router.get("/content")
 def library(after_profile_id: UUID | None = None, after_memory_id: UUID | None = None,
+            profile_id: UUID | None = None,
             principal: AuthenticatedSessionPrincipal = Depends(require_authenticated_principal)):
     if (after_profile_id is None) != (after_memory_id is None):
         raise HTTPException(422, "Both cursor fields are required.")
-    return execute(principal, "library", after_profile_id, after_memory_id)
+    return execute(principal, "library", after_profile_id, after_memory_id, profile_id)
 
 
 @router.get("/credits")
@@ -127,6 +182,54 @@ def edit_content(profile_id: UUID, memory_id: UUID, body: FamilyContentEdit,
 def update_collaboration(profile_id: UUID, memory_id: UUID, body: FamilyCollaborationUpdate,
                          principal: AuthenticatedSessionPrincipal = Depends(require_authenticated_principal)):
     return execute(principal, "update_collaboration", profile_id, memory_id, body)
+
+
+@router.get("/content/{profile_id}/{memory_id}/contributions")
+def contributions(profile_id: UUID, memory_id: UUID,
+                  principal: AuthenticatedSessionPrincipal = Depends(require_authenticated_principal)):
+    return execute(principal, "contributions", profile_id, memory_id)
+
+
+@router.patch("/content/{profile_id}/{memory_id}/audience")
+def update_audience(profile_id: UUID, memory_id: UUID, body: FamilyAudienceUpdate,
+                    principal: AuthenticatedSessionPrincipal = Depends(require_authenticated_principal)):
+    return execute(principal, "update_audience", profile_id, memory_id, body)
+
+
+@router.put("/content/{profile_id}/{memory_id}/contribution")
+def update_contribution(profile_id: UUID, memory_id: UUID, body: MemoryContribution,
+                        principal: AuthenticatedSessionPrincipal = Depends(require_authenticated_principal)):
+    return execute(principal, "update_contribution", profile_id, memory_id, body)
+
+
+@router.get("/spaces/{profile_id}/contributors")
+def space_contributors(profile_id: UUID, principal: AuthenticatedSessionPrincipal = Depends(require_authenticated_principal)):
+    return execute(principal, "space_contributors", profile_id)
+
+
+@router.put("/spaces/{profile_id}/contributors/{member_id}", status_code=204)
+def set_space_contributor(profile_id: UUID, member_id: UUID, body: SpaceContributor,
+                          principal: AuthenticatedSessionPrincipal = Depends(require_authenticated_principal)):
+    return execute(principal, "set_space_contributor", profile_id, member_id, body.family_id, body.enabled)
+
+
+@router.post("/spaces/{profile_id}/passes")
+def create_room_pass(profile_id: UUID, body: RoomPassCreate,
+                     principal: AuthenticatedSessionPrincipal = Depends(require_authenticated_principal)):
+    return execute(principal, "create_room_pass", profile_id, body.family_id, body.recipient_id,
+                   {item.share_id: item.revision for item in body.publications})
+
+
+@router.delete("/spaces/{profile_id}/passes/{pass_id}", status_code=204)
+def cancel_room_pass(profile_id: UUID, pass_id: UUID,
+                     principal: AuthenticatedSessionPrincipal = Depends(require_authenticated_principal)):
+    return execute(principal, "cancel_room_pass", profile_id, pass_id)
+
+
+@router.post("/room-passes/open")
+def open_room_pass(body: FamilyInvitationToken,
+                   principal: AuthenticatedSessionPrincipal = Depends(require_authenticated_principal)):
+    return execute(principal, "open_room_pass", body.code)
 
 
 @router.get("/content/{profile_id}/{memory_id}/media")
@@ -172,8 +275,14 @@ def create(body: FamilyCreate, principal: AuthenticatedSessionPrincipal = Depend
 
 
 @router.post("/invitations")
-def invite(principal: AuthenticatedSessionPrincipal = Depends(require_authenticated_principal)):
-    return execute(principal, "invite")
+def invite(body: FocusedFamilyInvite | None = None,
+           principal: AuthenticatedSessionPrincipal = Depends(require_authenticated_principal)):
+    return execute(principal, "invite", body.share_id if body else None)
+
+
+@router.post("/invitations/preview")
+def preview_invitation(body: FamilyInvitationToken, principal: AuthenticatedSessionPrincipal = Depends(require_authenticated_principal)):
+    return execute(principal, "invitation_preview", body.code)
 
 
 @router.post("/requests", status_code=204)

@@ -158,6 +158,8 @@ def test_legacy_migrations_are_exactly_frozen():
         "047_call_reservation_binding",
         "048_call_binding_erasure",
         "049_call_voice_selection",
+        "050_family_photo_sharing",
+        "051_family_room_passes",
     ]
 
     for migration in migrations[:6]:
@@ -710,6 +712,8 @@ def test_fresh_plan_bootstraps_through_008():
         "047_call_reservation_binding",
         "048_call_binding_erasure",
         "049_call_voice_selection",
+        "050_family_photo_sharing",
+        "051_family_room_passes",
     ]
 
 

@@ -4,7 +4,8 @@ from types import SimpleNamespace
 from uuid import uuid4
 from datetime import datetime, timezone
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
 import pytest
@@ -13,7 +14,15 @@ from pydantic import ValidationError
 from app.services.family_repository import FamilyRepository
 from app.services.family_credit_ledger import FamilyCreditLedger
 from app.services.subscription_credit_period import monthly_credit_periods, grant_family_periods
-from app.routes.family import FamilyCreate, FamilyJoin, FamilyContent, FamilyContentEdit, FamilyCollaborationUpdate
+from app.routes.family import (
+    FamilyAudienceUpdate, FamilyCollaborationUpdate, FamilyContent, FamilyContentEdit,
+    FamilyCreate, FamilyJoin, MemoryContribution,
+)
+from app.routes import family as family_routes
+from app.security import user_auth
+from app.security.session_tokens import SessionTokenAuthority
+from app.services.user_identity_repository import UserIdentityRepository
+from app.services.user_session_repository import UserSessionRepository
 
 
 @pytest.fixture
@@ -270,6 +279,229 @@ def content_data(family_data):
 
 def story(family_id, revision=0, text="A shared afternoon"):
     return FamilyContent(family_id=family_id, profile_name="Person", title="An afternoon", text=text, kind="story", expected_revision=revision)
+
+
+def test_family_http_entry_invite_approval_and_revocation_use_live_sessions(family_data, monkeypatch):
+    _, people, url = family_data
+    owner, guest, stranger = people[:3]
+    monkeypatch.setenv("DATABASE_URL", url)
+    authority = SessionTokenAuthority(signing_secret=uuid4().hex)
+    sessions = UserSessionRepository(database_url=url, token_authority=authority)
+    users = UserIdentityRepository(database_url=url)
+    monkeypatch.setattr(user_auth, "get_session_token_authority", lambda: authority)
+    monkeypatch.setattr(user_auth, "get_user_session_repository", lambda: sessions)
+    monkeypatch.setattr(user_auth, "get_user_identity_repository", lambda: users)
+    def bearer(person):
+        _, pair = sessions.create_session(user_id=person.user.user_id)
+        return {"Authorization": f"Bearer {pair.access_token}"}
+
+    organizer, invited, other = (bearer(person) for person in (owner, guest, stranger))
+    app = FastAPI()
+    app.include_router(family_routes.router, prefix="/v1/family")
+    with TestClient(app) as client:
+        root = "/v1/family"
+        assert client.get(root).status_code == 401
+        fresh = client.get(root, headers=organizer)
+        assert fresh.json() == {"family": None, "pending_family_name": None}
+        assert fresh.headers["cache-control"] == "no-store"
+        invalid = client.post(root + "/requests", headers=invited, json={"code": "A"*43, "display_name": "Guest"})
+        assert invalid.status_code == 404
+        assert invalid.json()["detail"] == "This invitation is unavailable. Ask for a new invitation."
+        assert client.get(root, headers=invited).json() == {"family": None, "pending_family_name": None}
+        assert client.post(root, headers=organizer, json={"name": "QA Family", "display_name": "Organizer"}).status_code == 204
+        created = client.post(root + "/invitations", headers=organizer, json={}).json()
+        preview = root + "/invitations/preview"
+        token = {"code": created["code"]}
+        assert client.post(preview, json=token).status_code == 401
+        assert client.post(preview, headers=invited, json={"code": "B"*43}).status_code == 404
+        assert client.post(preview, headers=organizer, json=token).status_code == 409
+        viewed = client.post(preview, headers=invited, json=token)
+        assert viewed.json() == {"family_name": "QA Family"}
+        assert viewed.headers["cache-control"] == "no-store"
+        assert client.get(root, headers=invited).json() == {"family": None, "pending_family_name": None}
+        assert client.post(root + "/requests", headers=invited, json={"code": created["code"], "display_name": "Guest"}).status_code == 204
+        assert client.post(preview, headers=other, json=token).status_code == 404
+        assert client.get(root, headers=invited).json() == {"family": None, "pending_family_name": "QA Family"}
+        request = root + "/invitations/" + created["invitation_id"] + "/approve"
+        assert client.post(request, headers=other).status_code == 404
+        assert client.post(request, headers=organizer).status_code == 204
+        active = client.get(root, headers=invited).json()["family"]
+        assert len(active["members"]) == 2 and active["current_user_id"] == str(guest.user.user_id)
+        assert client.delete(root + "/members/" + str(guest.user.user_id), headers=organizer).status_code == 204
+        assert client.get(root + "/content", headers=invited).status_code == 404
+        assert client.post(preview, headers=invited, json=token).status_code == 404
+        revoked = client.post(root + "/invitations", headers=organizer, json={}).json()
+        assert client.delete(root + "/invitations/" + revoked["invitation_id"], headers=organizer).status_code == 204
+        assert client.post(preview, headers=invited, json={"code": revoked["code"]}).status_code == 404
+
+
+def test_targeted_family_share_does_not_inherit_new_members_or_restore_on_rejoin(content_data):
+    repo, people, _, profile = content_data
+    owner, recipient, other_member, outsider = people[:4]
+    add_member(repo, owner, other_member)
+    fid = repo.snapshot(owner)["family"]["family_id"]
+    memory = uuid4()
+    payload = story(fid).model_copy(update={"audience_user_ids": [recipient.user.user_id]})
+    repo.publish_content(owner, profile, memory, payload)
+    assert repo.library(owner)["items"][0]["audience_user_ids"] == [recipient.user.user_id]
+    assert repo.library(recipient, profile_id=profile)["items"][0]["audience_user_ids"] is None
+    assert repo.library(recipient, profile_id=uuid4())["items"] == []
+    assert repo.library(other_member)["items"] == []
+    for who in (other_member, outsider):
+        for endpoint in (repo.content_item, repo.content_media, repo.contributions):
+            with pytest.raises(HTTPException) as error:
+                endpoint(who, profile, memory, 1) if endpoint != repo.contributions else endpoint(who, profile, memory)
+            assert error.value.status_code == 404
+    audience = FamilyAudienceUpdate(family_id=fid, expected_revision=1, audience_user_ids=[other_member.user.user_id])
+    assert repo.update_audience(owner, profile, memory, audience)["revision"] == 2
+    assert repo.update_audience(owner, profile, memory, audience)["revision"] == 2
+    assert repo.library(recipient)["items"] == []
+    assert len(repo.library(other_member)["items"]) == 1
+    repo.remove(owner, other_member.user.user_id)
+    add_member(repo, owner, other_member)
+    assert repo.library(other_member)["items"] == []
+
+
+def test_room_pass_grants_only_the_selected_publication_to_the_named_member(content_data):
+    repo, people, url, profile = content_data
+    owner, recipient, other_member, outsider = people[:4]
+    add_member(repo, owner, other_member)
+    fid = repo.snapshot(owner)["family"]["family_id"]
+    chosen, kept_private = uuid4(), uuid4()
+    for memory in (chosen, kept_private):
+        repo.publish_content(owner, profile, memory, story(fid).model_copy(update={"audience_user_ids": []}))
+    share = repo.content_item(owner, profile, chosen, 1)["share_id"]
+    room_pass = repo.create_room_pass(owner, profile, fid, recipient.user.user_id, {share: 1})
+    assert repo.library(recipient)["items"] == []
+    for person in (other_member, outsider, owner):
+        with pytest.raises(HTTPException) as error:
+            repo.open_room_pass(person, room_pass["code"])
+        assert error.value.status_code == 404
+    assert repo.library(other_member)["items"] == []
+    assert repo.open_room_pass(recipient, room_pass["code"]) == {
+        "family_id": fid, "profile_id": profile, "profile_name": "Person",
+    }
+    assert [row["memory_id"] for row in repo.library(recipient, profile_id=profile)["items"]] == [chosen]
+    assert repo.open_room_pass(recipient, room_pass["code"])["profile_id"] == profile
+    assert repo.content_item(owner, profile, chosen, 2)["revision"] == 2
+    with psycopg.connect(url) as db:
+        assert db.execute("SELECT COUNT(*) FROM profile_memberships WHERE user_id=%s",
+                          (recipient.user.user_id,)).fetchone()[0] == 0
+    with pytest.raises(HTTPException) as error:
+        repo.cancel_room_pass(owner, profile, room_pass["pass_id"])
+    assert error.value.status_code == 409
+    repo.update_audience(owner, profile, chosen, FamilyAudienceUpdate(
+        family_id=fid, expected_revision=2, audience_user_ids=[]))
+    with pytest.raises(HTTPException) as error:
+        repo.open_room_pass(recipient, room_pass["code"])
+    assert error.value.status_code == 404
+    assert repo.library(recipient)["items"] == []
+
+
+def test_room_pass_checks_scope_expiry_and_publication_revision(content_data):
+    repo, people, url, profile = content_data
+    owner, recipient, other_member = people[:3]
+    add_member(repo, owner, other_member)
+    fid = repo.snapshot(owner)["family"]["family_id"]
+    chosen, other = uuid4(), uuid4()
+    for memory in (chosen, other):
+        repo.publish_content(owner, profile, memory, story(fid).model_copy(update={"audience_user_ids": []}))
+    selected = repo.content_item(owner, profile, chosen, 1)["share_id"]
+    changed = repo.content_item(owner, profile, other, 1)["share_id"]
+    for creator, room in ((other_member, profile), (owner, uuid4())):
+        with pytest.raises(HTTPException) as error:
+            repo.create_room_pass(creator, room, fid, recipient.user.user_id, {selected: 1})
+        assert error.value.status_code == 404
+    room_pass = repo.create_room_pass(owner, profile, fid, recipient.user.user_id, {selected: 1, changed: 1})
+    repo.update_audience(owner, profile, other, FamilyAudienceUpdate(
+        family_id=fid, expected_revision=1, audience_user_ids=[other_member.user.user_id]))
+    with pytest.raises(HTTPException) as error:
+        repo.open_room_pass(recipient, room_pass["code"])
+    assert error.value.status_code == 409
+    assert repo.library(recipient)["items"] == []
+    fresh = repo.create_room_pass(owner, profile, fid, recipient.user.user_id, {selected: 1})
+    with pytest.raises(HTTPException) as error:
+        repo.open_room_pass(recipient, room_pass["code"])
+    assert error.value.status_code == 404
+    repo.cancel_room_pass(owner, profile, fresh["pass_id"])
+    with pytest.raises(HTTPException) as error:
+        repo.open_room_pass(recipient, fresh["code"])
+    assert error.value.status_code == 404
+    expired = repo.create_room_pass(owner, profile, fid, recipient.user.user_id, {selected: 1})
+    with psycopg.connect(url) as db:
+        db.execute("UPDATE family_room_passes SET expires_at=NOW()-INTERVAL '1 second' WHERE pass_id=%s", (expired["pass_id"],))
+    with pytest.raises(HTTPException) as error:
+        repo.open_room_pass(recipient, expired["code"])
+    assert error.value.status_code == 404
+    repo.purge_expired()
+    with psycopg.connect(url) as db:
+        assert db.execute("SELECT 1 FROM family_room_passes WHERE pass_id=%s", (expired["pass_id"],)).fetchone() is None
+
+
+def test_focused_invite_grants_only_the_approved_memory(content_data):
+    repo, people, _, profile = content_data
+    owner, before, claimant, new_member = people[:4]
+    fid = repo.snapshot(owner)["family"]["family_id"]
+    memory, another = uuid4(), uuid4()
+    repo.publish_content(owner, profile, memory, story(fid).model_copy(update={"audience_user_ids": []}))
+    repo.publish_content(owner, profile, another, story(fid))
+    share = repo.content_item(owner, profile, memory, 1)["share_id"]
+    invite = repo.invite(owner, share)
+    repo.claim(claimant, invite["code"], "Guest")
+    with pytest.raises(HTTPException) as error:
+        repo.content_item(claimant, profile, memory, None)
+    assert error.value.status_code == 404
+    repo.resolve_invitation(owner, invite["invitation_id"], True)
+    assert repo.snapshot(claimant)["family"]["entry"] == {"profile_id": profile, "memory_id": memory, "share_id": share}
+    assert [row["memory_id"] for row in repo.library(claimant)["items"]] == [memory]
+    assert [row["memory_id"] for row in repo.library(before)["items"]] == [another]
+    invite = repo.invite(owner, share)
+    unused = repo.invite(owner, share)
+    repo.claim(new_member, invite["code"], "Guest")
+    repo.withdraw_content(owner, profile, memory, 2)
+    with pytest.raises(HTTPException) as error:
+        repo.resolve_invitation(owner, invite["invitation_id"], True)
+    assert error.value.status_code == 409
+    with pytest.raises(HTTPException) as error:
+        repo.claim(new_member, unused["code"], "Guest")
+    assert error.value.status_code == 404
+    assert repo.snapshot(new_member)["pending_family_name"] is None
+    assert repo.snapshot(owner)["family"]["invitations"] == []
+    assert repo.snapshot(claimant)["family"]["entry"] is None
+
+
+def test_contribution_does_not_grant_original_access_or_survive_republication(content_data):
+    repo, people, url, profile = content_data
+    owner, member = people[:2]
+    uid = member.user.user_id
+    fid = repo.snapshot(owner)["family"]["family_id"]
+    memory = uuid4()
+    repo.publish_content(owner, profile, memory, story(fid))
+    share = repo.content_item(owner, profile, memory, 1)["share_id"]
+    body = MemoryContribution(share_id=share, expected_revision=0, text="My perspective")
+    with pytest.raises(HTTPException) as error:
+        repo.update_contribution(member, profile, memory, body)
+    assert error.value.status_code == 403
+    repo.set_space_contributor(owner, profile, uid, fid, True)
+    assert repo.space_contributors(owner, profile)["member_ids"] == [uid]
+    assert repo.update_contribution(member, profile, memory, body)["items"][0]["revision"] == 1
+    assert repo.update_contribution(member, profile, memory, body)["items"][0]["revision"] == 1
+    assert repo.contributions(owner, profile, memory)["items"][0]["text"] == "My perspective"
+    assert repo.content_item(owner, profile, memory, 1)["payload"]["text"] == "A shared afternoon"
+    with psycopg.connect(url) as db:
+        assert db.execute("SELECT COUNT(*) FROM profile_memberships WHERE user_id=%s", (uid,)).fetchone()[0] == 0
+    repo.set_space_contributor(owner, profile, uid, fid, False)
+    assert not repo.contributions(member, profile, memory)["can_contribute"]
+    with pytest.raises(HTTPException):
+        repo.update_contribution(member, profile, memory, body.model_copy(update={"expected_revision": 1, "text": "No"}))
+    repo.update_contribution(member, profile, memory, body.model_copy(update={"expected_revision": 1, "text": None}))
+    assert repo.contributions(owner, profile, memory)["items"] == []
+    repo.withdraw_content(owner, profile, memory, 1)
+    repo.publish_content(owner, profile, memory, story(fid, 2))
+    assert repo.contributions(member, profile, memory)["items"] == []
+    with pytest.raises(HTTPException) as error:
+        repo.update_contribution(member, profile, memory, body)
+    assert error.value.status_code == 409
 
 
 def test_excluded_story_can_be_shared_without_provider_index_or_consent(content_data):
