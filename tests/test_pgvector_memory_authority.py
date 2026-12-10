@@ -252,7 +252,7 @@ def test_service_freezes_embedding_contract():
     )
 
     from app.services.pgvector_memory_service import PGVECTOR_SUPPORTED_EXTENSION_VERSIONS
-    assert PGVECTOR_SUPPORTED_EXTENSION_VERSIONS == {"0.8.2", "0.8.5"}
+    assert PGVECTOR_SUPPORTED_EXTENSION_VERSIONS == {"0.8.2", "0.8.5", "0.8.6"}
 
     assert (
         "PGVECTOR_EMBEDDING_DIMENSIONS = 1536"
